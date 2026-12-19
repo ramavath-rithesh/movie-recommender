@@ -1,0 +1,49 @@
+name: ALS Benchmark
+
+on:
+  push:
+    branches:
+      - improve-als-evaluation
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        working-directory: src
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ../requirements.txt
+          pip install certifi
+          
+      - name: Configure SSL certificates
+        run: echo "SSL_CERT_FILE=$(python -m certifi)" >> "$GITHUB_ENV"
+
+      - name: Run ALS experiments
+        working-directory: src
+        run: |
+          python - <<'PY'
+          from data_loader import load_data
+          from recommender import evaluate
+
+          ratings, movies = load_data()
+
+          configs = [
+              (30, 0.1, 10),
+              (20, 0.1, 10),
+              (50, 0.1, 10),
+              (30, 0.05, 15),
+              (30, 0.2, 15),
+          ]
+
+          for factors, reg, iterations in configs:
+              print(f"\nConfiguration: factors={factors}, reg={reg}, iterations={iterations}")
+              evaluate(ratings, movies, n_factors=factors, reg=reg, n_iter=iterations)
+          PY
