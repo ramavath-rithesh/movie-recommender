@@ -217,7 +217,7 @@ def precision_at_k(recommend_fn, test, k=10, threshold=4.0, max_users=500):
     return float(np.mean(scores)) if scores else 0.0
 
 
-def evaluate(ratings, movies, n_factors=30, k=10):
+def evaluate(ratings, movies, n_factors=30, reg=0.1, n_iter=10, k=10):
     train, test = train_test_split(ratings)
 
     # Baselines
@@ -227,7 +227,11 @@ def evaluate(ratings, movies, n_factors=30, k=10):
     rmse_movie = rmse(lambda u, m: movie_mean.get(m, global_mean), test)
 
     # Matrix factorization
-    model = MFRecommender(n_factors).fit(train)
+    model = MFRecommender(
+        n_factors=n_factors,
+        reg=reg,
+        n_iter=n_iter
+    ).fit(train)
     rmse_mf = rmse(model.predict, test)
     p_mf = precision_at_k(lambda u, n: model.recommend(u, n), test, k)
 
