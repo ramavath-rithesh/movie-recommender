@@ -20,7 +20,13 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
 from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
-from tmdb_client import LANGUAGES, TMDBClient, TMDBError, aggregate_recommendations  # noqa: E402
+from tmdb_client import (  # noqa: E402
+    LANGUAGES,
+    YOUTUBE_WATCH_URL,
+    TMDBClient,
+    TMDBError,
+    aggregate_recommendations,
+)
 
 RATING_OPTIONS = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
 
@@ -42,9 +48,11 @@ CSS = """
   border-radius: 999px; font-size: .82rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
   gap: 20px; margin: .8rem 0 1.5rem; }
-.card { position: relative; border-radius: 14px; overflow: hidden; background: #151a2e;
+.card { position: relative; display: flex; flex-direction: column; border-radius: 14px;
+  overflow: hidden; background: #151a2e;
   box-shadow: 0 6px 18px rgba(0,0,0,.4); transition: transform .2s ease, box-shadow .2s ease; }
 .card:hover { transform: translateY(-6px) scale(1.02); box-shadow: 0 14px 30px rgba(0,0,0,.6); }
+.poster-wrap { position: relative; overflow: hidden; }
 .poster { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block; background: #1d2240; }
 .ph { aspect-ratio: 2 / 3; display: flex; align-items: center; justify-content: center;
   padding: 14px; text-align: center; font-weight: 600;
@@ -56,13 +64,20 @@ CSS = """
 .over { position: absolute; inset: 0; background: rgba(8,10,20,.93); padding: 14px;
   font-size: .8rem; line-height: 1.35; opacity: 0; transition: opacity .2s ease; overflow: hidden; }
 .card:hover .over { opacity: 1; }
-.meta { padding: 10px 11px 13px; }
+.meta { padding: 10px 11px 13px; display: flex; flex-direction: column; flex: 1; }
 .t { font-weight: 600; font-size: .92rem; line-height: 1.25; display: -webkit-box;
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .sub { opacity: .65; font-size: .8rem; margin-top: 3px; }
 .chips { margin-top: 7px; display: flex; gap: 5px; flex-wrap: wrap; }
 .chips span { background: rgba(229,9,20,.18); color: #ff8a90; padding: 1px 8px;
   border-radius: 999px; font-size: .7rem; }
+.trailer-wrap { margin-top: auto; padding-top: 10px; }
+.trailer { display: flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 6px 10px; border-radius: 8px;
+  background: rgba(229,9,20,.16); border: 1px solid rgba(229,9,20,.45);
+  color: #ff9ea3 !important; text-decoration: none !important;
+  font-size: .78rem; font-weight: 600; transition: background .15s ease, color .15s ease, border-color .15s ease; }
+.trailer:hover { background: #e50914; color: #fff !important; border-color: #e50914; }
 h2, h3 { letter-spacing: -.01em; }
 .stTabs [data-baseweb="tab"] { font-size: 1rem; padding: 10px 18px; }
 .footer { opacity: .55; font-size: .78rem; text-align: center; margin: 2rem 0 .5rem; }
@@ -85,15 +100,60 @@ def card_html(movie):
     overview = html.escape((movie.get("overview") or "No description available.")[:230])
     chips = "".join(f"<span>{html.escape(g)}</span>" for g in (movie.get("genres") or [])[:2])
     year = html.escape(str(movie.get("year") or ""))
+    trailer_url = movie.get("trailer_url")
+    if isinstance(trailer_url, str) and trailer_url.startswith(YOUTUBE_WATCH_URL):
+        safe_url = html.escape(trailer_url, quote=True)
+        trailer = (
+            f'<div class="trailer-wrap"><a class="trailer" href="{safe_url}" '
+            f'target="_blank" rel="noopener noreferrer">▶ Watch Trailer</a></div>'
+        )
+    else:
+        trailer = ""
     return (
-        f'<div class="card">{image}{badge}{lang_tag}<div class="over">{overview}</div>'
+        f'<div class="card"><div class="poster-wrap">{image}{badge}{lang_tag}'
+        f'<div class="over">{overview}</div></div>'
         f'<div class="meta"><div class="t">{title}</div><div class="sub">{year}</div>'
-        f'<div class="chips">{chips}</div></div></div>'
+        f'<div class="chips">{chips}</div>{trailer}</div></div>'
     )
 
 
+def with_trailers(movies):
+    """Return shallow copies of movie dicts with YouTube trailer URLs attached."""
+    if not TMDB_KEY or not movies:
+        return movies
+    tmdb_ids = tuple(
+        sorted(
+            {
+                mid
+                for m in movies
+                if not m.get("trailer_url")
+                and isinstance((mid := m.get("tmdb_id") or m.get("id")), int)
+                and not isinstance(mid, bool)
+                and mid > 0
+            }
+        )
+    )
+    trailers = {}
+    if tmdb_ids:
+        try:
+            trailers = tmdb_trailers(TMDB_KEY, tmdb_ids)
+        except TMDBError:
+            trailers = {}
+    enriched = []
+    for m in movies:
+        card = dict(m)
+        if not card.get("trailer_url"):
+            mid = card.get("tmdb_id") or card.get("id")
+            trailer = trailers.get(mid)
+            if trailer:
+                card["trailer_url"] = trailer
+        enriched.append(card)
+    return enriched
+
+
 def show_cards(movies):
-    st.markdown(f'<div class="grid">{"".join(card_html(m) for m in movies)}</div>', unsafe_allow_html=True)
+    cards = with_trailers(movies)
+    st.markdown(f'<div class="grid">{"".join(card_html(m) for m in cards)}</div>', unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +188,11 @@ def tmdb_new(key, language, genre_id, days):
 @st.cache_data(ttl=3600, show_spinner=False)
 def tmdb_recs(key, movie_id):
     return TMDBClient(key).recommendations(movie_id)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def tmdb_trailers(key, movie_ids):
+    return TMDBClient(key).trailers_many(movie_ids)
 
 
 @st.cache_data(show_spinner="Loading MovieLens data...")
@@ -170,6 +235,8 @@ def movielens_cards(movie_ids, ml_info, links):
     cards = []
     for mid in movie_ids:
         card = dict(ml_info[mid])
+        if mid in links:
+            card["tmdb_id"] = links[mid]
         extra = posters.get(mid)
         if extra:
             card.update(poster=extra["poster"], overview=extra["overview"], language=extra["language"])

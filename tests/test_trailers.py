@@ -1,0 +1,333 @@
+"""Unit tests for TMDB trailer fetching and movie card integration."""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import tmdb_client  # noqa: E402
+from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
+from tmdb_client import (  # noqa: E402
+    TMDBClient,
+    TMDBError,
+    aggregate_recommendations,
+    get_trailer_url,
+)
+
+
+def _mock_response(payload=None, status_code=200, json_error=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.ok = 200 <= status_code < 300
+    if json_error is not None:
+        resp.json.side_effect = json_error
+    else:
+        resp.json.return_value = payload
+    return resp
+
+
+class TestTMDBTrailers(unittest.TestCase):
+    def setUp(self):
+        tmdb_client._TRAILER_CACHE.clear()
+
+    def tearDown(self):
+        tmdb_client._TRAILER_CACHE.clear()
+
+    @patch("tmdb_client.requests.get")
+    def test_official_youtube_trailer(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 550,
+                "results": [
+                    {
+                        "site": "YouTube",
+                        "type": "Trailer",
+                        "key": "official123",
+                        "official": True,
+                    }
+                ],
+            }
+        )
+        url = TMDBClient("test-key").trailer_url(550)
+        self.assertEqual(url, "https://www.youtube.com/watch?v=official123")
+        called_url = mock_get.call_args.args[0]
+        self.assertTrue(called_url.endswith("/movie/550/videos"))
+
+    @patch("tmdb_client.requests.get")
+    def test_unofficial_youtube_trailer_fallback(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 603,
+                "results": [
+                    {
+                        "site": "YouTube",
+                        "type": "Teaser",
+                        "key": "teaser999",
+                        "official": True,
+                    },
+                    {
+                        "site": "Vimeo",
+                        "type": "Trailer",
+                        "key": "vimeo888",
+                        "official": True,
+                    },
+                    {
+                        "site": "YouTube",
+                        "type": "Trailer",
+                        "key": "unofficial456",
+                        "official": False,
+                    },
+                ],
+            }
+        )
+        url = TMDBClient("test-key").trailer_url(603)
+        self.assertEqual(url, "https://www.youtube.com/watch?v=unofficial456")
+
+    @patch("tmdb_client.requests.get")
+    def test_multiple_trailers_prefers_official(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 157336,
+                "results": [
+                    {
+                        "site": "YouTube",
+                        "type": "Trailer",
+                        "key": "firstUnofficial",
+                        "official": False,
+                    },
+                    {
+                        "site": "YouTube",
+                        "type": "Trailer",
+                        "key": "firstOfficial",
+                        "official": True,
+                    },
+                    {
+                        "site": "YouTube",
+                        "type": "Trailer",
+                        "key": "secondOfficial",
+                        "official": True,
+                    },
+                ],
+            }
+        )
+        url = TMDBClient("test-key").trailer_url(157336)
+        self.assertEqual(url, "https://www.youtube.com/watch?v=firstOfficial")
+
+    @patch("tmdb_client.requests.get")
+    def test_movie_without_trailer_returns_none_and_caches(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 999,
+                "results": [
+                    {"site": "YouTube", "type": "Featurette", "key": "feat1", "official": True},
+                    {"site": "Vimeo", "type": "Trailer", "key": "vim1", "official": True},
+                ],
+            }
+        )
+        client = TMDBClient("test-key")
+        self.assertIsNone(client.trailer_url(999))
+        self.assertIsNone(client.trailer_url(999))
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch("tmdb_client.requests.get")
+    def test_empty_results_returns_none(self, mock_get):
+        mock_get.return_value = _mock_response({"id": 100, "results": []})
+        self.assertIsNone(TMDBClient("test-key").trailer_url(100))
+
+    @patch("tmdb_client.time.sleep", return_value=None)
+    @patch("tmdb_client.requests.get")
+    def test_failed_api_request_returns_none_without_caching(self, mock_get, _sleep):
+        mock_get.side_effect = requests.Timeout("timed out")
+        client = TMDBClient("test-key")
+        self.assertIsNone(client.trailer_url(777))
+        self.assertNotIn(777, tmdb_client._TRAILER_CACHE)
+
+        mock_get.side_effect = None
+        mock_get.return_value = _mock_response(
+            {
+                "id": 777,
+                "results": [
+                    {"site": "YouTube", "type": "Trailer", "key": "recovered", "official": True}
+                ],
+            }
+        )
+        self.assertEqual(
+            client.trailer_url(777),
+            "https://www.youtube.com/watch?v=recovered",
+        )
+
+    @patch("tmdb_client.requests.get")
+    def test_invalid_http_status_returns_none(self, mock_get):
+        mock_get.return_value = _mock_response(status_code=404)
+        self.assertIsNone(TMDBClient("test-key").trailer_url(404))
+
+    @patch("tmdb_client.requests.get")
+    def test_invalid_video_payloads_handled_gracefully(self, mock_get):
+        client = TMDBClient("test-key")
+        cases = [
+            _mock_response(json_error=ValueError("bad json")),
+            _mock_response(["not", "a", "dict"]),
+            _mock_response({"id": 1, "results": "not-a-list"}),
+            _mock_response({"id": 2, "results": [None, "bad", {"site": "YouTube", "type": "Trailer", "key": "   "}]}),
+        ]
+        for idx, resp in enumerate(cases, start=1):
+            mock_get.return_value = resp
+            self.assertIsNone(client.trailer_url(idx))
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("tmdb_client.requests.get")
+    def test_missing_api_key(self, mock_get):
+        with self.assertRaises(TMDBError):
+            TMDBClient(None)
+        self.assertIsNone(get_trailer_url(550, api_key=None))
+        mock_get.assert_not_called()
+
+    @patch("tmdb_client.requests.get")
+    def test_invalid_movie_ids_skip_api_call(self, mock_get):
+        client = TMDBClient("test-key")
+        for bad_id in (None, 0, -10, "abc", "", True, 3.14):
+            self.assertIsNone(client.trailer_url(bad_id))
+        mock_get.assert_not_called()
+
+    @patch("tmdb_client.requests.get")
+    def test_trailers_many_partial_failure_and_dedup(self, mock_get):
+        def fake_get(url, params=None, timeout=None):
+            if "/movie/1/videos" in url:
+                return _mock_response(
+                    {"id": 1, "results": [{"site": "YouTube", "type": "Trailer", "key": "ok1", "official": True}]}
+                )
+            if "/movie/2/videos" in url:
+                return _mock_response(status_code=404)
+            return _mock_response({"id": 3, "results": []})
+
+        mock_get.side_effect = fake_get
+        result = TMDBClient("test-key").trailers_many([1, 1, 2, 3, None, "bad"])
+        self.assertEqual(result, {1: "https://www.youtube.com/watch?v=ok1"})
+        self.assertEqual(mock_get.call_count, 3)
+
+    @patch("tmdb_client.requests.get")
+    def test_get_trailer_url_reuses_cache(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 42,
+                "results": [
+                    {"site": "YouTube", "type": "Trailer", "key": "cached42", "official": True}
+                ],
+            }
+        )
+        self.assertEqual(
+            get_trailer_url(42, api_key="test-key"),
+            "https://www.youtube.com/watch?v=cached42",
+        )
+        self.assertEqual(
+            get_trailer_url(42, api_key="test-key"),
+            "https://www.youtube.com/watch?v=cached42",
+        )
+        self.assertEqual(mock_get.call_count, 1)
+
+
+class TestAppAndRecommendations(unittest.TestCase):
+    def setUp(self):
+        tmdb_client._TRAILER_CACHE.clear()
+
+    def tearDown(self):
+        tmdb_client._TRAILER_CACHE.clear()
+
+    def test_card_html_with_and_without_trailer(self):
+        # Load only card_html logic cleanly by running app.py via Streamlit AppTest would hit network;
+        # import via ast extraction of card_html with its globals instead.
+        import ast
+        import html as html_mod
+
+        source = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        card_node = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "card_html"
+        )
+        ns = {"html": html_mod, "YOUTUBE_WATCH_URL": tmdb_client.YOUTUBE_WATCH_URL}
+        exec(compile(ast.Module(body=[card_node], type_ignores=[]), "app.py", "exec"), ns)
+        card_html = ns["card_html"]
+
+        with_trailer = card_html(
+            {
+                "title": "Inception",
+                "year": 2010,
+                "genres": ["Sci-Fi", "Action"],
+                "rating": 8.4,
+                "language": "en",
+                "overview": "A thief steals secrets through dream-sharing.",
+                "trailer_url": "https://www.youtube.com/watch?v=YoHD9XEInc0",
+            }
+        )
+        self.assertIn("▶ Watch Trailer", with_trailer)
+        self.assertIn('href="https://www.youtube.com/watch?v=YoHD9XEInc0"', with_trailer)
+        self.assertIn('target="_blank" rel="noopener noreferrer"', with_trailer)
+        self.assertIn('class="poster-wrap"', with_trailer)
+
+        without_trailer = card_html(
+            {
+                "title": "Obscure Movie",
+                "year": 2001,
+                "genres": ["Drama"],
+                "rating": 6.5,
+            }
+        )
+        self.assertNotIn("Watch Trailer", without_trailer)
+        self.assertNotIn("<a ", without_trailer)
+
+        invalid_trailer = card_html(
+            {
+                "title": "Bad Link Movie",
+                "trailer_url": "javascript:alert(1)",
+            }
+        )
+        self.assertNotIn("Watch Trailer", invalid_trailer)
+        self.assertNotIn("javascript:", invalid_trailer)
+
+    def test_existing_recommendation_functions(self):
+        recs = aggregate_recommendations(
+            {1: 5.0, 2: 4.5},
+            lambda mid: [
+                {"id": 10, "title": "Shared Pick", "votes": 100, "language": "en"},
+                {"id": 11, "title": "Other Pick", "votes": 50, "language": "te"},
+            ],
+            n=2,
+        )
+        self.assertEqual(recs[0][0]["id"], 10)
+
+        movies = pd.DataFrame(
+            {
+                "movieId": [1, 2, 3],
+                "title": ["Toy Story (1995)", "Jumanji (1995)", "Heat (1995)"],
+                "genres": [["Adventure", "Animation"], ["Adventure", "Fantasy"], ["Action", "Crime"]],
+                "year": [1995, 1995, 1995],
+            }
+        )
+        ratings = pd.DataFrame(
+            {
+                "userId": [1, 1, 2, 2, 3, 3],
+                "movieId": [1, 2, 1, 3, 2, 3],
+                "rating": [5.0, 4.0, 4.5, 3.5, 4.0, 5.0],
+            }
+        )
+        pop = popular_movies(ratings, movies, n=2, min_ratings=2)
+        self.assertEqual(len(pop), 2)
+
+        content = ContentRecommender(movies)
+        sim = content.similar_to("toy story (1995)", n=2)
+        self.assertEqual(int(sim.iloc[0]["movieId"]), 2)
+
+        mf = MFRecommender(n_factors=2, n_iter=2).fit(ratings)
+        mf_recs = mf.recommend_for_ratings({1: 5.0}, n=2, min_ratings=1)
+        self.assertEqual(len(mf_recs), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
