@@ -70,7 +70,7 @@ def _normalize_movie_id(movie_id):
 
 
 def youtube_trailer_search_url(title, year=None):
-    """Build a YouTube search URL for finding trailers by movie title."""
+    """Build a YouTube search URL for finding an official trailer by movie title."""
     if not isinstance(title, str):
         return None
     clean_title = title.strip()
@@ -80,12 +80,16 @@ def youtube_trailer_search_url(title, year=None):
     year_str = str(year).strip() if year is not None else ""
     if year_str and year_str not in clean_title:
         parts.append(year_str)
-    parts.append("trailer")
+    parts.append("official trailer")
     return f"{YOUTUBE_SEARCH_URL}{quote_plus(' '.join(parts))}"
 
 
-def _select_trailer_urls(videos):
-    """Return deduplicated YouTube trailer URLs (official first, preserving TMDB order)."""
+def _select_trailer_candidates(videos):
+    """Return deduplicated YouTube trailer candidates (official first, TMDB order preserved).
+
+    Each item is a dict: {"url": str, "official": bool}.
+    If a duplicate key first appears unofficial and later official, it is promoted.
+    """
     if not isinstance(videos, list):
         return []
     official_keys = []
@@ -112,7 +116,20 @@ def _select_trailer_urls(videos):
         elif key not in other_set:
             other_set.add(key)
             other_keys.append(key)
-    return [f"{YOUTUBE_WATCH_URL}{quote(key, safe='')}" for key in official_keys + other_keys]
+    candidates = [
+        {"url": f"{YOUTUBE_WATCH_URL}{quote(key, safe='')}", "official": True}
+        for key in official_keys
+    ]
+    candidates.extend(
+        {"url": f"{YOUTUBE_WATCH_URL}{quote(key, safe='')}", "official": False}
+        for key in other_keys
+    )
+    return candidates
+
+
+def _select_trailer_urls(videos):
+    """Return deduplicated YouTube trailer URLs (official first, preserving TMDB order)."""
+    return [c["url"] for c in _select_trailer_candidates(videos)]
 
 
 def _select_trailer_url(videos):
@@ -221,13 +238,13 @@ class TMDBClient:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return {i: d for i, d in pool.map(fetch, movie_ids) if d}
 
-    def trailer_urls(self, movie_id):
-        """Return ranked YouTube trailer URLs for a movie (official first)."""
+    def trailer_candidates(self, movie_id):
+        """Return ranked YouTube trailer dicts ({'url', 'official'}), official first."""
         mid = _normalize_movie_id(movie_id)
         if mid is None:
             return []
         if mid in _TRAILER_CACHE:
-            return list(_TRAILER_CACHE[mid])
+            return [{"url": url, "official": official} for url, official in _TRAILER_CACHE[mid]]
         try:
             data = self._get(f"/movie/{mid}/videos")
         except (TMDBError, ValueError):
@@ -237,17 +254,21 @@ class TMDBClient:
         results = data.get("results")
         if not isinstance(results, list):
             return []
-        urls = _select_trailer_urls(results)
-        _TRAILER_CACHE[mid] = tuple(urls)
-        return list(urls)
+        candidates = _select_trailer_candidates(results)
+        _TRAILER_CACHE[mid] = tuple((c["url"], c["official"]) for c in candidates)
+        return candidates
+
+    def trailer_urls(self, movie_id):
+        """Return ranked YouTube trailer URLs for a movie (official first)."""
+        return [c["url"] for c in self.trailer_candidates(movie_id)]
 
     def trailer_url(self, movie_id):
         """Return the primary YouTube trailer URL for a movie, or None if unavailable."""
         urls = self.trailer_urls(movie_id)
         return urls[0] if urls else None
 
-    def trailer_urls_many(self, movie_ids, workers=8):
-        """Fetch ranked YouTube trailer URLs for several movies at once."""
+    def trailer_candidates_many(self, movie_ids, workers=8):
+        """Fetch ranked YouTube trailer candidates for several movies at once."""
         unique_ids = []
         seen = set()
         for raw_id in movie_ids:
@@ -259,10 +280,17 @@ class TMDBClient:
             return {}
 
         def fetch(movie_id):
-            return movie_id, self.trailer_urls(movie_id)
+            return movie_id, self.trailer_candidates(movie_id)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return {mid: urls for mid, urls in pool.map(fetch, unique_ids) if urls}
+            return {mid: cands for mid, cands in pool.map(fetch, unique_ids) if cands}
+
+    def trailer_urls_many(self, movie_ids, workers=8):
+        """Fetch ranked YouTube trailer URLs for several movies at once."""
+        return {
+            mid: [c["url"] for c in cands]
+            for mid, cands in self.trailer_candidates_many(movie_ids, workers=workers).items()
+        }
 
     def trailers_many(self, movie_ids, workers=8):
         """Fetch primary YouTube trailer URL for several movies at once."""

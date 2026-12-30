@@ -86,9 +86,14 @@ CSS = """
   color: #d6daee !important; text-decoration: none !important;
   font-size: .7rem; font-weight: 500; transition: background .15s ease, color .15s ease, border-color .15s ease; }
 .trailer-alt:hover { background: rgba(229,9,20,.25); color: #fff !important; border-color: rgba(229,9,20,.45); }
-.trailer-search { text-align: center; font-size: .72rem; color: #b6bdd8 !important;
-  text-decoration: none !important; opacity: .85; transition: color .15s ease, opacity .15s ease; }
-.trailer-search:hover { color: #ff9ea3 !important; opacity: 1; text-decoration: underline !important; }
+.trailer-note { font-size: .66rem; line-height: 1.25; color: #9ea6c4; text-align: center; }
+.trailer-search { display: flex; align-items: center; justify-content: center; text-align: center;
+  padding: 5px 8px; border-radius: 7px;
+  background: rgba(99,125,255,.14); border: 1px solid rgba(130,154,255,.4);
+  color: #c8d3ff !important; text-decoration: none !important;
+  font-size: .72rem; font-weight: 600; line-height: 1.2;
+  transition: background .15s ease, color .15s ease, border-color .15s ease; }
+.trailer-search:hover { background: rgba(99,125,255,.32); color: #fff !important; border-color: rgba(154,175,255,.75); }
 h2, h3 { letter-spacing: -.01em; }
 .stTabs [data-baseweb="tab"] { font-size: 1rem; padding: 10px 18px; }
 .footer { opacity: .55; font-size: .78rem; text-align: center; margin: 2rem 0 .5rem; }
@@ -111,40 +116,73 @@ def card_html(movie):
     overview = html.escape((movie.get("overview") or "No description available.")[:230])
     chips = "".join(f"<span>{html.escape(g)}</span>" for g in (movie.get("genres") or [])[:2])
     year = html.escape(str(movie.get("year") or ""))
-    raw_urls = movie.get("trailer_urls")
-    candidates = list(raw_urls) if isinstance(raw_urls, (list, tuple)) else []
-    if not candidates and movie.get("trailer_url"):
-        candidates = [movie.get("trailer_url")]
-    valid_urls = []
+    raw_candidates = movie.get("trailer_candidates")
+    normalized_candidates = []
+    if isinstance(raw_candidates, (list, tuple)):
+        for item in raw_candidates:
+            if isinstance(item, dict):
+                normalized_candidates.append(
+                    {"url": item.get("url"), "official": item.get("official") is True}
+                )
+    if not normalized_candidates:
+        raw_urls = movie.get("trailer_urls")
+        legacy_urls = list(raw_urls) if isinstance(raw_urls, (list, tuple)) else []
+        if not legacy_urls and movie.get("trailer_url"):
+            legacy_urls = [movie.get("trailer_url")]
+        normalized_candidates = [{"url": url, "official": False} for url in legacy_urls]
+
+    valid_candidates = []
     seen_urls = set()
-    for url in candidates:
+    for item in normalized_candidates:
+        url = item.get("url")
         if isinstance(url, str) and url.startswith(YOUTUBE_WATCH_URL) and url not in seen_urls:
             seen_urls.add(url)
-            valid_urls.append(url)
+            valid_candidates.append({"url": url, "official": item.get("official") is True})
 
     trailer_parts = []
-    if valid_urls:
-        primary_url = html.escape(valid_urls[0], quote=True)
-        trailer_parts.append(
-            f'<a class="trailer" href="{primary_url}" '
-            f'target="_blank" rel="noopener noreferrer">▶ Watch Trailer</a>'
+    if valid_candidates:
+        primary = valid_candidates[0]
+        primary_url = html.escape(primary["url"], quote=True)
+        primary_label = "▶ Official Trailer" if primary["official"] else "▶ Watch Trailer"
+        primary_title = (
+            "Official YouTube trailer (availability may vary by region)"
+            if primary["official"]
+            else "YouTube trailer (availability may vary by region)"
         )
-        alt_urls = valid_urls[1:4]
-        if alt_urls:
-            alt_links = "".join(
-                f'<a class="trailer-alt" href="{html.escape(alt_url, quote=True)}" '
-                f'title="Alternative trailer {idx}" aria-label="Alternative trailer {idx}" '
-                f'target="_blank" rel="noopener noreferrer">Alt {idx}</a>'
-                for idx, alt_url in enumerate(alt_urls, start=1)
-            )
-            trailer_parts.append(f'<div class="trailer-alts">{alt_links}</div>')
+        trailer_parts.append(
+            f'<a class="trailer" href="{primary_url}" title="{primary_title}" '
+            f'target="_blank" rel="noopener noreferrer">{primary_label}</a>'
+        )
+        alt_items = valid_candidates[1:4]
+        if alt_items:
+            official_num = 2 if primary["official"] else 1
+            alt_num = 1
+            alt_links = []
+            for item in alt_items:
+                if item["official"]:
+                    label = f"Official {official_num}"
+                    tip = f"Alternative official YouTube trailer {official_num} (may be region-restricted)"
+                    official_num += 1
+                else:
+                    label = f"Alt {alt_num}"
+                    tip = f"Alternative YouTube trailer {alt_num} (may be region-restricted)"
+                    alt_num += 1
+                alt_links.append(
+                    f'<a class="trailer-alt" href="{html.escape(item["url"], quote=True)}" '
+                    f'title="{tip}" aria-label="{tip}" '
+                    f'target="_blank" rel="noopener noreferrer">{label}</a>'
+                )
+            trailer_parts.append(f'<div class="trailer-alts">{"".join(alt_links)}</div>')
+        trailer_parts.append(
+            '<div class="trailer-note">Some YouTube trailers may be region-restricted.</div>'
+        )
 
     search_url = youtube_trailer_search_url(movie.get("title"), movie.get("year"))
     if isinstance(search_url, str) and search_url.startswith(YOUTUBE_SEARCH_URL):
         safe_search = html.escape(search_url, quote=True)
         trailer_parts.append(
             f'<a class="trailer-search" href="{safe_search}" '
-            f'target="_blank" rel="noopener noreferrer">Find another trailer</a>'
+            f'target="_blank" rel="noopener noreferrer">Find another trailer on YouTube</a>'
         )
 
     trailer = f'<div class="trailer-wrap">{"".join(trailer_parts)}</div>' if trailer_parts else ""
@@ -157,7 +195,7 @@ def card_html(movie):
 
 
 def with_trailers(movies):
-    """Return shallow copies of movie dicts with ranked YouTube trailer URLs attached."""
+    """Return shallow copies of movie dicts with ranked YouTube trailer candidates attached."""
     if not TMDB_KEY or not movies:
         return movies
     tmdb_ids = tuple(
@@ -165,7 +203,8 @@ def with_trailers(movies):
             {
                 mid
                 for m in movies
-                if not m.get("trailer_urls")
+                if not m.get("trailer_candidates")
+                and not m.get("trailer_urls")
                 and not m.get("trailer_url")
                 and isinstance((mid := m.get("tmdb_id") or m.get("id")), int)
                 and not isinstance(mid, bool)
@@ -182,12 +221,13 @@ def with_trailers(movies):
     enriched = []
     for m in movies:
         card = dict(m)
-        if not card.get("trailer_urls") and not card.get("trailer_url"):
+        if not card.get("trailer_candidates") and not card.get("trailer_urls") and not card.get("trailer_url"):
             mid = card.get("tmdb_id") or card.get("id")
-            urls = trailers.get(mid)
-            if urls:
-                card["trailer_urls"] = urls
-                card["trailer_url"] = urls[0]
+            candidates = trailers.get(mid)
+            if candidates:
+                card["trailer_candidates"] = candidates
+                card["trailer_urls"] = [c["url"] for c in candidates]
+                card["trailer_url"] = candidates[0]["url"]
         enriched.append(card)
     return enriched
 
@@ -233,7 +273,7 @@ def tmdb_recs(key, movie_id):
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def tmdb_trailers(key, movie_ids):
-    return TMDBClient(key).trailer_urls_many(movie_ids)
+    return TMDBClient(key).trailer_candidates_many(movie_ids)
 
 
 @st.cache_data(show_spinner="Loading MovieLens data...")
