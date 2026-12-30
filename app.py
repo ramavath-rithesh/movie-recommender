@@ -22,10 +22,12 @@ from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
 from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
+    YOUTUBE_SEARCH_URL,
     YOUTUBE_WATCH_URL,
     TMDBClient,
     TMDBError,
     aggregate_recommendations,
+    youtube_trailer_search_url,
 )
 
 RATING_OPTIONS = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
@@ -71,13 +73,22 @@ CSS = """
 .chips { margin-top: 7px; display: flex; gap: 5px; flex-wrap: wrap; }
 .chips span { background: rgba(229,9,20,.18); color: #ff8a90; padding: 1px 8px;
   border-radius: 999px; font-size: .7rem; }
-.trailer-wrap { margin-top: auto; padding-top: 10px; }
+.trailer-wrap { margin-top: auto; padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .trailer { display: flex; align-items: center; justify-content: center; gap: 5px;
   padding: 6px 10px; border-radius: 8px;
   background: rgba(229,9,20,.16); border: 1px solid rgba(229,9,20,.45);
   color: #ff9ea3 !important; text-decoration: none !important;
   font-size: .78rem; font-weight: 600; transition: background .15s ease, color .15s ease, border-color .15s ease; }
 .trailer:hover { background: #e50914; color: #fff !important; border-color: #e50914; }
+.trailer-alts { display: flex; gap: 5px; flex-wrap: wrap; }
+.trailer-alt { flex: 1 1 auto; text-align: center; padding: 3px 6px; border-radius: 6px;
+  background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.14);
+  color: #d6daee !important; text-decoration: none !important;
+  font-size: .7rem; font-weight: 500; transition: background .15s ease, color .15s ease, border-color .15s ease; }
+.trailer-alt:hover { background: rgba(229,9,20,.25); color: #fff !important; border-color: rgba(229,9,20,.45); }
+.trailer-search { text-align: center; font-size: .72rem; color: #b6bdd8 !important;
+  text-decoration: none !important; opacity: .85; transition: color .15s ease, opacity .15s ease; }
+.trailer-search:hover { color: #ff9ea3 !important; opacity: 1; text-decoration: underline !important; }
 h2, h3 { letter-spacing: -.01em; }
 .stTabs [data-baseweb="tab"] { font-size: 1rem; padding: 10px 18px; }
 .footer { opacity: .55; font-size: .78rem; text-align: center; margin: 2rem 0 .5rem; }
@@ -100,15 +111,43 @@ def card_html(movie):
     overview = html.escape((movie.get("overview") or "No description available.")[:230])
     chips = "".join(f"<span>{html.escape(g)}</span>" for g in (movie.get("genres") or [])[:2])
     year = html.escape(str(movie.get("year") or ""))
-    trailer_url = movie.get("trailer_url")
-    if isinstance(trailer_url, str) and trailer_url.startswith(YOUTUBE_WATCH_URL):
-        safe_url = html.escape(trailer_url, quote=True)
-        trailer = (
-            f'<div class="trailer-wrap"><a class="trailer" href="{safe_url}" '
-            f'target="_blank" rel="noopener noreferrer">▶ Watch Trailer</a></div>'
+    raw_urls = movie.get("trailer_urls")
+    candidates = list(raw_urls) if isinstance(raw_urls, (list, tuple)) else []
+    if not candidates and movie.get("trailer_url"):
+        candidates = [movie.get("trailer_url")]
+    valid_urls = []
+    seen_urls = set()
+    for url in candidates:
+        if isinstance(url, str) and url.startswith(YOUTUBE_WATCH_URL) and url not in seen_urls:
+            seen_urls.add(url)
+            valid_urls.append(url)
+
+    trailer_parts = []
+    if valid_urls:
+        primary_url = html.escape(valid_urls[0], quote=True)
+        trailer_parts.append(
+            f'<a class="trailer" href="{primary_url}" '
+            f'target="_blank" rel="noopener noreferrer">▶ Watch Trailer</a>'
         )
-    else:
-        trailer = ""
+        alt_urls = valid_urls[1:4]
+        if alt_urls:
+            alt_links = "".join(
+                f'<a class="trailer-alt" href="{html.escape(alt_url, quote=True)}" '
+                f'title="Alternative trailer {idx}" aria-label="Alternative trailer {idx}" '
+                f'target="_blank" rel="noopener noreferrer">Alt {idx}</a>'
+                for idx, alt_url in enumerate(alt_urls, start=1)
+            )
+            trailer_parts.append(f'<div class="trailer-alts">{alt_links}</div>')
+
+    search_url = youtube_trailer_search_url(movie.get("title"), movie.get("year"))
+    if isinstance(search_url, str) and search_url.startswith(YOUTUBE_SEARCH_URL):
+        safe_search = html.escape(search_url, quote=True)
+        trailer_parts.append(
+            f'<a class="trailer-search" href="{safe_search}" '
+            f'target="_blank" rel="noopener noreferrer">Find another trailer</a>'
+        )
+
+    trailer = f'<div class="trailer-wrap">{"".join(trailer_parts)}</div>' if trailer_parts else ""
     return (
         f'<div class="card"><div class="poster-wrap">{image}{badge}{lang_tag}'
         f'<div class="over">{overview}</div></div>'
@@ -118,7 +157,7 @@ def card_html(movie):
 
 
 def with_trailers(movies):
-    """Return shallow copies of movie dicts with YouTube trailer URLs attached."""
+    """Return shallow copies of movie dicts with ranked YouTube trailer URLs attached."""
     if not TMDB_KEY or not movies:
         return movies
     tmdb_ids = tuple(
@@ -126,7 +165,8 @@ def with_trailers(movies):
             {
                 mid
                 for m in movies
-                if not m.get("trailer_url")
+                if not m.get("trailer_urls")
+                and not m.get("trailer_url")
                 and isinstance((mid := m.get("tmdb_id") or m.get("id")), int)
                 and not isinstance(mid, bool)
                 and mid > 0
@@ -142,11 +182,12 @@ def with_trailers(movies):
     enriched = []
     for m in movies:
         card = dict(m)
-        if not card.get("trailer_url"):
+        if not card.get("trailer_urls") and not card.get("trailer_url"):
             mid = card.get("tmdb_id") or card.get("id")
-            trailer = trailers.get(mid)
-            if trailer:
-                card["trailer_url"] = trailer
+            urls = trailers.get(mid)
+            if urls:
+                card["trailer_urls"] = urls
+                card["trailer_url"] = urls[0]
         enriched.append(card)
     return enriched
 
@@ -192,7 +233,7 @@ def tmdb_recs(key, movie_id):
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def tmdb_trailers(key, movie_ids):
-    return TMDBClient(key).trailers_many(movie_ids)
+    return TMDBClient(key).trailer_urls_many(movie_ids)
 
 
 @st.cache_data(show_spinner="Loading MovieLens data...")

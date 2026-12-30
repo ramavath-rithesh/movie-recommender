@@ -19,6 +19,8 @@ from tmdb_client import (  # noqa: E402
     TMDBError,
     aggregate_recommendations,
     get_trailer_url,
+    get_trailer_urls,
+    youtube_trailer_search_url,
 )
 
 
@@ -119,6 +121,66 @@ class TestTMDBTrailers(unittest.TestCase):
         )
         url = TMDBClient("test-key").trailer_url(157336)
         self.assertEqual(url, "https://www.youtube.com/watch?v=firstOfficial")
+        urls = TMDBClient("test-key").trailer_urls(157336)
+        self.assertEqual(
+            urls,
+            [
+                "https://www.youtube.com/watch?v=firstOfficial",
+                "https://www.youtube.com/watch?v=secondOfficial",
+                "https://www.youtube.com/watch?v=firstUnofficial",
+            ],
+        )
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch("tmdb_client.requests.get")
+    def test_trailer_urls_deduplicates_and_filters_invalid(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 551,
+                "results": [
+                    {"site": "YouTube", "type": "Trailer", "key": "dupKey", "official": False},
+                    {"site": "YouTube", "type": "Trailer", "key": "dupKey", "official": True},
+                    {"site": "YouTube", "type": "Trailer", "key": "   ", "official": True},
+                    {"site": "Vimeo", "type": "Trailer", "key": "vimKey", "official": True},
+                    {"site": "YouTube", "type": "Teaser", "key": "teaserKey", "official": True},
+                    {"site": "YouTube", "type": "Trailer", "key": "offKey", "official": True},
+                    {"site": "YouTube", "type": "Trailer", "key": "altKey", "official": False},
+                ],
+            }
+        )
+        urls = TMDBClient("test-key").trailer_urls(551)
+        self.assertEqual(
+            urls,
+            [
+                "https://www.youtube.com/watch?v=dupKey",
+                "https://www.youtube.com/watch?v=offKey",
+                "https://www.youtube.com/watch?v=altKey",
+            ],
+        )
+
+    @patch("tmdb_client.requests.get")
+    def test_trailer_urls_promotes_unofficial_duplicate_to_official(self, mock_get):
+        mock_get.return_value = _mock_response(
+            {
+                "id": 552,
+                "results": [
+                    {"site": "YouTube", "type": "Trailer", "key": "promotedKey", "official": False},
+                    {"site": "YouTube", "type": "Trailer", "key": "otherUnofficial", "official": False},
+                    {"site": "YouTube", "type": "Trailer", "key": "firstOfficial", "official": True},
+                    {"site": "YouTube", "type": "Trailer", "key": "promotedKey", "official": True},
+                    {"site": "YouTube", "type": "Trailer", "key": "firstOfficial", "official": False},
+                ],
+            }
+        )
+        urls = TMDBClient("test-key").trailer_urls(552)
+        self.assertEqual(
+            urls,
+            [
+                "https://www.youtube.com/watch?v=firstOfficial",
+                "https://www.youtube.com/watch?v=promotedKey",
+                "https://www.youtube.com/watch?v=otherUnofficial",
+            ],
+        )
 
     @patch("tmdb_client.requests.get")
     def test_movie_without_trailer_returns_none_and_caches(self, mock_get):
@@ -187,6 +249,7 @@ class TestTMDBTrailers(unittest.TestCase):
         with self.assertRaises(TMDBError):
             TMDBClient(None)
         self.assertIsNone(get_trailer_url(550, api_key=None))
+        self.assertEqual(get_trailer_urls(550, api_key=None), [])
         mock_get.assert_not_called()
 
     @patch("tmdb_client.requests.get")
@@ -211,6 +274,54 @@ class TestTMDBTrailers(unittest.TestCase):
         result = TMDBClient("test-key").trailers_many([1, 1, 2, 3, None, "bad"])
         self.assertEqual(result, {1: "https://www.youtube.com/watch?v=ok1"})
         self.assertEqual(mock_get.call_count, 3)
+
+    @patch("tmdb_client.time.sleep", return_value=None)
+    @patch("tmdb_client.requests.get")
+    def test_trailer_urls_many_partial_failure_and_ranking(self, mock_get, _sleep):
+        def fake_get(url, params=None, timeout=None):
+            if "/movie/10/videos" in url:
+                return _mock_response(
+                    {
+                        "id": 10,
+                        "results": [
+                            {"site": "YouTube", "type": "Trailer", "key": "u1", "official": False},
+                            {"site": "YouTube", "type": "Trailer", "key": "o1", "official": True},
+                        ],
+                    }
+                )
+            if "/movie/20/videos" in url:
+                return _mock_response(status_code=500)
+            return _mock_response({"id": 30, "results": []})
+
+        mock_get.side_effect = fake_get
+        result = TMDBClient("test-key").trailer_urls_many([10, 10, 20, 30, None])
+        self.assertEqual(
+            result,
+            {
+                10: [
+                    "https://www.youtube.com/watch?v=o1",
+                    "https://www.youtube.com/watch?v=u1",
+                ]
+            },
+        )
+        # 1 call for movie 10 (deduplicated) + 3 retry attempts for movie 20 (HTTP 500) + 1 for movie 30
+        self.assertEqual(mock_get.call_count, 5)
+
+    def test_youtube_trailer_search_url(self):
+        self.assertEqual(
+            youtube_trailer_search_url("Inception", 2010),
+            "https://www.youtube.com/results?search_query=Inception+2010+trailer",
+        )
+        self.assertEqual(
+            youtube_trailer_search_url("Toy Story (1995)", 1995),
+            "https://www.youtube.com/results?search_query=Toy+Story+%281995%29+trailer",
+        )
+        self.assertEqual(
+            youtube_trailer_search_url("RRR"),
+            "https://www.youtube.com/results?search_query=RRR+trailer",
+        )
+        self.assertIsNone(youtube_trailer_search_url("   "))
+        self.assertIsNone(youtube_trailer_search_url(None))
 
     @patch("tmdb_client.requests.get")
     def test_get_trailer_url_reuses_cache(self, mock_get):
@@ -251,10 +362,16 @@ class TestAppAndRecommendations(unittest.TestCase):
         card_node = next(
             node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "card_html"
         )
-        ns = {"html": html_mod, "YOUTUBE_WATCH_URL": tmdb_client.YOUTUBE_WATCH_URL}
+        ns = {
+            "html": html_mod,
+            "YOUTUBE_WATCH_URL": tmdb_client.YOUTUBE_WATCH_URL,
+            "YOUTUBE_SEARCH_URL": tmdb_client.YOUTUBE_SEARCH_URL,
+            "youtube_trailer_search_url": tmdb_client.youtube_trailer_search_url,
+        }
         exec(compile(ast.Module(body=[card_node], type_ignores=[]), "app.py", "exec"), ns)
         card_html = ns["card_html"]
 
+        # Single trailer
         with_trailer = card_html(
             {
                 "title": "Inception",
@@ -269,8 +386,37 @@ class TestAppAndRecommendations(unittest.TestCase):
         self.assertIn("▶ Watch Trailer", with_trailer)
         self.assertIn('href="https://www.youtube.com/watch?v=YoHD9XEInc0"', with_trailer)
         self.assertIn('target="_blank" rel="noopener noreferrer"', with_trailer)
+        self.assertNotIn("trailer-alts", with_trailer)
+        self.assertIn("Find another trailer", with_trailer)
+        self.assertIn(
+            'href="https://www.youtube.com/results?search_query=Inception+2010+trailer"',
+            with_trailer,
+        )
         self.assertIn('class="poster-wrap"', with_trailer)
 
+        # Multiple trailers (capped at 3 alternative links after primary)
+        multi_trailer = card_html(
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "trailer_urls": [
+                    "https://www.youtube.com/watch?v=primary01",
+                    "https://www.youtube.com/watch?v=alt02",
+                    "https://www.youtube.com/watch?v=alt03",
+                    "https://www.youtube.com/watch?v=alt04",
+                    "https://www.youtube.com/watch?v=alt05",
+                ],
+            }
+        )
+        self.assertIn('href="https://www.youtube.com/watch?v=primary01"', multi_trailer)
+        self.assertIn('class="trailer-alts"', multi_trailer)
+        self.assertIn('href="https://www.youtube.com/watch?v=alt02"', multi_trailer)
+        self.assertIn('href="https://www.youtube.com/watch?v=alt03"', multi_trailer)
+        self.assertIn('href="https://www.youtube.com/watch?v=alt04"', multi_trailer)
+        self.assertNotIn("alt05", multi_trailer)
+        self.assertIn("Find another trailer", multi_trailer)
+
+        # No trailer: omit Watch Trailer, show fallback search link
         without_trailer = card_html(
             {
                 "title": "Obscure Movie",
@@ -280,8 +426,31 @@ class TestAppAndRecommendations(unittest.TestCase):
             }
         )
         self.assertNotIn("Watch Trailer", without_trailer)
-        self.assertNotIn("<a ", without_trailer)
+        self.assertNotIn("trailer-alts", without_trailer)
+        self.assertIn("Find another trailer", without_trailer)
+        self.assertIn(
+            'href="https://www.youtube.com/results?search_query=Obscure+Movie+2001+trailer"',
+            without_trailer,
+        )
 
+        # Invalid trailer link filtered out; valid fallback retained
+        mixed_invalid = card_html(
+            {
+                "title": "Mixed Links",
+                "year": 2022,
+                "trailer_urls": [
+                    "javascript:alert(1)",
+                    "https://vimeo.com/12345",
+                    "https://www.youtube.com/watch?v=validKey",
+                ],
+            }
+        )
+        self.assertNotIn("javascript:", mixed_invalid)
+        self.assertNotIn("vimeo.com", mixed_invalid)
+        self.assertIn('href="https://www.youtube.com/watch?v=validKey"', mixed_invalid)
+        self.assertNotIn("trailer-alts", mixed_invalid)
+
+        # Only invalid trailer link: omit Watch Trailer, keep search fallback
         invalid_trailer = card_html(
             {
                 "title": "Bad Link Movie",
@@ -290,6 +459,7 @@ class TestAppAndRecommendations(unittest.TestCase):
         )
         self.assertNotIn("Watch Trailer", invalid_trailer)
         self.assertNotIn("javascript:", invalid_trailer)
+        self.assertIn("Find another trailer", invalid_trailer)
 
     def test_existing_recommendation_functions(self):
         recs = aggregate_recommendations(

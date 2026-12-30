@@ -16,7 +16,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import requests
 
@@ -24,6 +24,7 @@ BASE_URL = "https://api.themoviedb.org/3"
 IMAGE_URL = "https://image.tmdb.org/t/p/w342"
 THUMB_URL = "https://image.tmdb.org/t/p/w92"
 YOUTUBE_WATCH_URL = "https://www.youtube.com/watch?v="
+YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query="
 
 # Movie details and trailers never change much, so keep them for the life of the app
 _DETAILS_CACHE = {}
@@ -68,11 +69,29 @@ def _normalize_movie_id(movie_id):
     return None
 
 
-def _select_trailer_url(videos):
-    """Pick the best YouTube trailer URL (official preferred, else first match)."""
-    if not isinstance(videos, list):
+def youtube_trailer_search_url(title, year=None):
+    """Build a YouTube search URL for finding trailers by movie title."""
+    if not isinstance(title, str):
         return None
-    fallback_key = None
+    clean_title = title.strip()
+    if not clean_title:
+        return None
+    parts = [clean_title]
+    year_str = str(year).strip() if year is not None else ""
+    if year_str and year_str not in clean_title:
+        parts.append(year_str)
+    parts.append("trailer")
+    return f"{YOUTUBE_SEARCH_URL}{quote_plus(' '.join(parts))}"
+
+
+def _select_trailer_urls(videos):
+    """Return deduplicated YouTube trailer URLs (official first, preserving TMDB order)."""
+    if not isinstance(videos, list):
+        return []
+    official_keys = []
+    other_keys = []
+    official_set = set()
+    other_set = set()
     for video in videos:
         if not isinstance(video, dict):
             continue
@@ -82,15 +101,24 @@ def _select_trailer_url(videos):
         if not isinstance(raw_key, str):
             continue
         key = raw_key.strip()
-        if not key:
+        if not key or key in official_set:
             continue
         if video.get("official") is True:
-            return f"{YOUTUBE_WATCH_URL}{quote(key, safe='')}"
-        if fallback_key is None:
-            fallback_key = key
-    if fallback_key is not None:
-        return f"{YOUTUBE_WATCH_URL}{quote(fallback_key, safe='')}"
-    return None
+            if key in other_set:
+                other_set.remove(key)
+                other_keys.remove(key)
+            official_set.add(key)
+            official_keys.append(key)
+        elif key not in other_set:
+            other_set.add(key)
+            other_keys.append(key)
+    return [f"{YOUTUBE_WATCH_URL}{quote(key, safe='')}" for key in official_keys + other_keys]
+
+
+def _select_trailer_url(videos):
+    """Pick the best YouTube trailer URL (official preferred, else first match)."""
+    urls = _select_trailer_urls(videos)
+    return urls[0] if urls else None
 
 
 def normalize(movie):
@@ -193,28 +221,33 @@ class TMDBClient:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return {i: d for i, d in pool.map(fetch, movie_ids) if d}
 
-    def trailer_url(self, movie_id):
-        """Return the YouTube trailer URL for a movie, or None if unavailable."""
+    def trailer_urls(self, movie_id):
+        """Return ranked YouTube trailer URLs for a movie (official first)."""
         mid = _normalize_movie_id(movie_id)
         if mid is None:
-            return None
+            return []
         if mid in _TRAILER_CACHE:
-            return _TRAILER_CACHE[mid]
+            return list(_TRAILER_CACHE[mid])
         try:
             data = self._get(f"/movie/{mid}/videos")
         except (TMDBError, ValueError):
-            return None
+            return []
         if not isinstance(data, dict):
-            return None
+            return []
         results = data.get("results")
         if not isinstance(results, list):
-            return None
-        url = _select_trailer_url(results)
-        _TRAILER_CACHE[mid] = url
-        return url
+            return []
+        urls = _select_trailer_urls(results)
+        _TRAILER_CACHE[mid] = tuple(urls)
+        return list(urls)
 
-    def trailers_many(self, movie_ids, workers=8):
-        """Fetch YouTube trailer URLs for several movies at once."""
+    def trailer_url(self, movie_id):
+        """Return the primary YouTube trailer URL for a movie, or None if unavailable."""
+        urls = self.trailer_urls(movie_id)
+        return urls[0] if urls else None
+
+    def trailer_urls_many(self, movie_ids, workers=8):
+        """Fetch ranked YouTube trailer URLs for several movies at once."""
         unique_ids = []
         seen = set()
         for raw_id in movie_ids:
@@ -226,10 +259,17 @@ class TMDBClient:
             return {}
 
         def fetch(movie_id):
-            return movie_id, self.trailer_url(movie_id)
+            return movie_id, self.trailer_urls(movie_id)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return {mid: url for mid, url in pool.map(fetch, unique_ids) if url}
+            return {mid: urls for mid, urls in pool.map(fetch, unique_ids) if urls}
+
+    def trailers_many(self, movie_ids, workers=8):
+        """Fetch primary YouTube trailer URL for several movies at once."""
+        return {
+            mid: urls[0]
+            for mid, urls in self.trailer_urls_many(movie_ids, workers=workers).items()
+        }
 
     def recommendations(self, movie_id, pages=2):
         """Movies that TMDB users who liked this movie also liked."""
@@ -242,13 +282,19 @@ class TMDBClient:
         return results
 
 
-def get_trailer_url(movie_id, api_key=None):
-    """Fetch a movie's YouTube trailer URL, returning None if unavailable."""
+def get_trailer_urls(movie_id, api_key=None):
+    """Fetch ranked YouTube trailer URLs for a movie, returning [] if unavailable."""
     try:
         client = TMDBClient(api_key)
     except TMDBError:
-        return None
-    return client.trailer_url(movie_id)
+        return []
+    return client.trailer_urls(movie_id)
+
+
+def get_trailer_url(movie_id, api_key=None):
+    """Fetch a movie's primary YouTube trailer URL, returning None if unavailable."""
+    urls = get_trailer_urls(movie_id, api_key=api_key)
+    return urls[0] if urls else None
 
 
 def aggregate_recommendations(my_ratings, fetch_recs, n=10, language=None, min_votes=10):
