@@ -124,20 +124,26 @@ def card_html(movie):
                 normalized_candidates.append(
                     {"url": item.get("url"), "official": item.get("official") is True}
                 )
-    if not normalized_candidates:
-        raw_urls = movie.get("trailer_urls")
-        legacy_urls = list(raw_urls) if isinstance(raw_urls, (list, tuple)) else []
-        if not legacy_urls and movie.get("trailer_url"):
-            legacy_urls = [movie.get("trailer_url")]
-        normalized_candidates = [{"url": url, "official": False} for url in legacy_urls]
+    legacy_raw = movie.get("trailer_urls")
+    legacy_urls = list(legacy_raw) if isinstance(legacy_raw, (list, tuple)) else []
+    if not legacy_urls and movie.get("trailer_url"):
+        legacy_urls = [movie.get("trailer_url")]
+    normalized_candidates.extend({"url": url, "official": False} for url in legacy_urls)
 
     valid_candidates = []
-    seen_urls = set()
+    by_url = {}
     for item in normalized_candidates:
         url = item.get("url")
-        if isinstance(url, str) and url.startswith(YOUTUBE_WATCH_URL) and url not in seen_urls:
-            seen_urls.add(url)
-            valid_candidates.append({"url": url, "official": item.get("official") is True})
+        if not isinstance(url, str) or not url.startswith(YOUTUBE_WATCH_URL):
+            continue
+        is_official = item.get("official") is True
+        if url in by_url:
+            if is_official and not by_url[url]["official"]:
+                by_url[url]["official"] = True
+            continue
+        entry = {"url": url, "official": is_official}
+        by_url[url] = entry
+        valid_candidates.append(entry)
 
     trailer_parts = []
     if valid_candidates:

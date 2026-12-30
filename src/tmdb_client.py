@@ -80,7 +80,8 @@ def youtube_trailer_search_url(title, year=None):
     year_str = str(year).strip() if year is not None else ""
     if year_str and year_str not in clean_title:
         parts.append(year_str)
-    parts.append("official trailer")
+    if not clean_title.lower().endswith("trailer"):
+        parts.append("official trailer")
     return f"{YOUTUBE_SEARCH_URL}{quote_plus(' '.join(parts))}"
 
 

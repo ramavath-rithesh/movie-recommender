@@ -328,6 +328,18 @@ class TestTMDBTrailers(unittest.TestCase):
             youtube_trailer_search_url("RRR"),
             "https://www.youtube.com/results?search_query=RRR+official+trailer",
         )
+        self.assertEqual(
+            youtube_trailer_search_url("Inception Trailer", 2010),
+            "https://www.youtube.com/results?search_query=Inception+Trailer+2010",
+        )
+        self.assertEqual(
+            youtube_trailer_search_url("Dune Official Trailer", 2021),
+            "https://www.youtube.com/results?search_query=Dune+Official+Trailer+2021",
+        )
+        self.assertEqual(
+            youtube_trailer_search_url("Trailer Park Boys", 2001),
+            "https://www.youtube.com/results?search_query=Trailer+Park+Boys+2001+official+trailer",
+        )
         self.assertIsNone(youtube_trailer_search_url("   "))
         self.assertIsNone(youtube_trailer_search_url(""))
         self.assertIsNone(youtube_trailer_search_url(None))
@@ -527,6 +539,32 @@ class TestAppAndRecommendations(unittest.TestCase):
         self.assertNotIn("trailer-wrap", missing_title)
         self.assertNotIn("Find another trailer on YouTube", missing_title)
         self.assertNotIn("javascript:", missing_title)
+
+        # Duplicate candidate promoted to official + legacy fallback when candidates invalid
+        dedup_promoted = card_html(
+            {
+                "title": "Edge Case",
+                "year": 2023,
+                "trailer_candidates": [
+                    {"url": "https://www.youtube.com/watch?v=sameKey", "official": False},
+                    {"url": "https://www.youtube.com/watch?v=sameKey", "official": True},
+                ],
+            }
+        )
+        self.assertIn("▶ Official Trailer", dedup_promoted)
+        self.assertEqual(dedup_promoted.count("sameKey"), 1)
+        self.assertNotIn("trailer-alts", dedup_promoted)
+
+        legacy_fallback = card_html(
+            {
+                "title": "Fallback Case",
+                "trailer_candidates": [None, {"url": "javascript:alert(1)", "official": True}],
+                "trailer_url": "https://www.youtube.com/watch?v=legacyOk",
+            }
+        )
+        self.assertIn("▶ Watch Trailer", legacy_fallback)
+        self.assertIn('href="https://www.youtube.com/watch?v=legacyOk"', legacy_fallback)
+        self.assertNotIn("javascript:", legacy_fallback)
 
         # Only invalid trailer link with valid title: omit Watch Trailer, keep search fallback
         invalid_trailer = card_html(
