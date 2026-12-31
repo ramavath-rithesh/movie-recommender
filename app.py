@@ -10,6 +10,8 @@ Sections:
 """
 
 import html
+import importlib
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -18,20 +20,63 @@ from urllib.parse import urlparse
 import pandas as pd
 import streamlit as st
 
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+SRC_DIR = Path(__file__).resolve().parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
-from recommender import (  # noqa: E402
-    FUZZY_MATCH_THRESHOLD,
-    ContentRecommender,
-    MFRecommender,
-    build_search_index,
-    classify_tmdb_match,
-    popular_movies,
-    rank_tmdb_results,
-    search_movies,
-    split_query_year,
+_RECOMMENDER_PATH = SRC_DIR / "recommender.py"
+_REQUIRED_RECOMMENDER_EXPORTS = (
+    "FUZZY_MATCH_THRESHOLD",
+    "ContentRecommender",
+    "MFRecommender",
+    "build_search_index",
+    "classify_tmdb_match",
+    "popular_movies",
+    "rank_tmdb_results",
+    "search_movies",
+    "split_query_year",
 )
+
+
+def _load_recommender():
+    """Load `src/recommender.py`, reloading if Streamlit hot-reload left a stale module in sys.modules."""
+    try:
+        mod = importlib.import_module("recommender")
+    except ModuleNotFoundError as exc:
+        if exc.name != "recommender":
+            raise
+        mod = None
+    mod_file = getattr(mod, "__file__", None) if mod is not None else None
+    wrong_path = mod is None or not mod_file or Path(mod_file).resolve() != _RECOMMENDER_PATH.resolve()
+    missing_exports = (
+        list(_REQUIRED_RECOMMENDER_EXPORTS)
+        if mod is None
+        else [name for name in _REQUIRED_RECOMMENDER_EXPORTS if not hasattr(mod, name)]
+    )
+    if wrong_path or missing_exports:
+        if not wrong_path and getattr(mod, "__spec__", None) is not None:
+            mod = importlib.reload(mod)
+        else:
+            spec = importlib.util.spec_from_file_location("recommender", _RECOMMENDER_PATH)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create module spec for {_RECOMMENDER_PATH}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["recommender"] = mod
+            spec.loader.exec_module(mod)
+    return mod
+
+
+_recommender = _load_recommender()
+from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
+FUZZY_MATCH_THRESHOLD = _recommender.FUZZY_MATCH_THRESHOLD
+ContentRecommender = _recommender.ContentRecommender
+MFRecommender = _recommender.MFRecommender
+build_search_index = _recommender.build_search_index
+classify_tmdb_match = _recommender.classify_tmdb_match
+popular_movies = _recommender.popular_movies
+rank_tmdb_results = _recommender.rank_tmdb_results
+search_movies = _recommender.search_movies
+split_query_year = _recommender.split_query_year
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
     TMDBClient,
