@@ -198,6 +198,12 @@ def normalize(movie):
             if isinstance(raw_genres, list)
             else []
         )
+    raw_runtime = movie.get("runtime")
+    runtime = (
+        int(raw_runtime)
+        if isinstance(raw_runtime, int) and not isinstance(raw_runtime, bool) and raw_runtime > 0
+        else None
+    )
     return {
         "id": movie["id"],
         "title": movie.get("title") or movie.get("original_title") or "Untitled",
@@ -211,6 +217,7 @@ def normalize(movie):
         "rating": movie.get("vote_average") or 0.0,
         "votes": movie.get("vote_count") or 0,
         "genre_ids": genre_ids,
+        "runtime": runtime,
     }
 
 
