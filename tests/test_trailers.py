@@ -13,7 +13,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import tmdb_client  # noqa: E402
-from recommender import ContentRecommender, MFRecommender, popular_movies, search_movies  # noqa: E402
+from recommender import (  # noqa: E402
+    FUZZY_MATCH_THRESHOLD,
+    ContentRecommender,
+    MFRecommender,
+    build_search_index,
+    popular_movies,
+    search_movies,
+)
 from tmdb_client import (  # noqa: E402
     TMDBClient,
     TMDBError,
@@ -744,20 +751,25 @@ class TestAppAndRecommendations(unittest.TestCase):
             }
         )
 
-        # Trailing article reordering ("The Matrix" matches "Matrix, The (1999)" first and "The Matrix Reloaded" second) and deduplication
+        # Trailing article reordering ("The Matrix" matches "Matrix, The (1999)" at 100%) and deduplication
         matrix_res = search_movies(catalog, "The Matrix")
-        self.assertEqual(list(matrix_res["movieId"]), [2571, 6365])
+        self.assertEqual(int(matrix_res.iloc[0]["movieId"]), 2571)
+        self.assertEqual(float(matrix_res.iloc[0]["similarity"]), 100.0)
+        self.assertEqual(matrix_res["movieId"].nunique(), len(matrix_res))
+        self.assertTrue((matrix_res["similarity"] >= FUZZY_MATCH_THRESHOLD).all())
 
         # Different capitalization and whitespace
-        self.assertEqual(list(search_movies(catalog, "  tHe   mAtRiX  ")["movieId"]), [2571, 6365])
+        self.assertEqual(int(search_movies(catalog, "  tHe   mAtRiX  ").iloc[0]["movieId"]), 2571)
 
-        # Partial title across all matching records
+        # Partial title across matching records (matr -> Matrix is 80% >= 75%)
         mat_partial = search_movies(catalog, "matr")
         self.assertEqual(list(mat_partial["movieId"]), [2571, 6365])
+        self.assertTrue((mat_partial["similarity"] >= FUZZY_MATCH_THRESHOLD).all())
 
         # Paradise query
         paradise = search_movies(catalog, "Paradise")
         self.assertEqual(set(paradise["movieId"]), {523, 3456})
+        self.assertTrue((paradise["similarity"] >= FUZZY_MATCH_THRESHOLD).all())
 
         # Punctuation / hyphen / apostrophe / diacritics
         self.assertEqual(list(search_movies(catalog, "Spiderman")["movieId"]), [5349])
@@ -768,42 +780,67 @@ class TestAppAndRecommendations(unittest.TestCase):
         # Missing year (pd.NA) handled cleanly
         self.assertEqual(list(search_movies(catalog, "Missing Year")["movieId"]), [999])
 
+        # Unrelated random query returns empty
+        self.assertTrue(search_movies(catalog, "xyzqwerty").empty)
+
+        # Configurable threshold filters out lower-scoring fuzzy matches
+        self.assertTrue(search_movies(catalog, "The Matrx", threshold=99).empty)
+        self.assertIn(2571, set(search_movies(catalog, "The Matrx", threshold=75)["movieId"]))
+
         # Empty and no-result queries
         self.assertTrue(search_movies(catalog, "   ").empty)
         self.assertTrue(search_movies(catalog, "zzzz-no-such-movie").empty)
 
-        # ContentRecommender.find_title uses the same normalized matching
+        # ContentRecommender.find_title uses the same normalized fuzzy matching
         content = ContentRecommender(catalog.drop_duplicates(subset=["movieId"]))
-        self.assertEqual(content.find_title("The Matrix"), "matrix, the (1999)")
-        self.assertEqual(content.find_title("Spiderman"), "spider-man (2002)")
+        self.assertEqual(content.find_title("The Matrx"), "matrix, the (1999)")
+        self.assertEqual(content.find_title("Spidermn"), "spider-man (2002)")
         self.assertEqual(content.find_title("Amelie"), "amélie (2001)")
+        self.assertIsNone(content.find_title("xyzqwerty"))
         self.assertIsNone(content.find_title("   "))
 
-    def test_search_movies_on_real_movielens_dataset_if_present(self):
+    def test_fuzzy_search_on_real_movielens_dataset_if_present(self):
         from data_loader import DEFAULT_DATA_DIR, load_data, load_links
 
         if not (DEFAULT_DATA_DIR / "movies.csv").exists():
             self.skipTest("MovieLens dataset not present")
         _, movies = load_data(DEFAULT_DATA_DIR, download=False)
         links = load_links(DEFAULT_DATA_DIR)
+        idx = build_search_index(movies)
+        self.assertEqual(FUZZY_MATCH_THRESHOLD, 75)
 
-        paradise = search_movies(movies, "Paradise")
-        self.assertGreaterEqual(len(paradise), 17)
-        self.assertEqual(paradise["movieId"].nunique(), len(paradise))
+        expected_hits = {
+            "Avengrs": "avengers",
+            "Spidermn": "spider-man",
+            "Interstlar": "interstellar",
+            "Batmn": "batman",
+            "The Matrx": "matrix, the",
+            "Amelie": "amelie",
+            "The Matrix": "matrix, the",
+            "Paradise": "paradise",
+            "Inception": "inception",
+        }
+        for query, must_contain in expected_hits.items():
+            res = search_movies(movies, query, threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
+            self.assertFalse(res.empty, f"Expected matches for {query!r}")
+            self.assertEqual(res["movieId"].nunique(), len(res))
+            self.assertTrue(
+                (res["similarity"] >= FUZZY_MATCH_THRESHOLD).all(),
+                f"Found result below threshold for {query!r}",
+            )
+            # Sorted descending by similarity
+            sims = list(res["similarity"])
+            self.assertEqual(sims, sorted(sims, reverse=True))
+            self.assertIn(must_contain, res.iloc[0]["title"].lower(), f"Top hit for {query!r}: {res.iloc[0]['title']}")
 
-        the_matrix = search_movies(movies, "The Matrix")
-        self.assertIn(2571, set(the_matrix["movieId"]))
         self.assertEqual(links.get(2571), 603)
-        self.assertEqual(int(the_matrix.iloc[0]["movieId"]), 2571)
+        self.assertTrue(search_movies(movies, "xyzqwerty", search_index=idx).empty)
 
-        spider = search_movies(movies, "Spiderman")
-        self.assertIn(5349, set(spider["movieId"]))
-
-        # Verify catalog includes movies without TMDB mappings (searchable without crashing)
+        # Verify unmapped movies remain searchable without crashing
         unmapped = movies[~movies["movieId"].isin(links)]
         self.assertGreater(len(unmapped), 0)
         sample_title = unmapped.iloc[0]["title"]
-        self.assertFalse(search_movies(movies, sample_title).empty)
+        self.assertFalse(search_movies(movies, sample_title, search_index=idx).empty)
 
 
 if __name__ == "__main__":

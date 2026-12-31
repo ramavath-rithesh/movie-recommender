@@ -21,7 +21,14 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
-from recommender import ContentRecommender, MFRecommender, popular_movies, search_movies  # noqa: E402
+from recommender import (  # noqa: E402
+    FUZZY_MATCH_THRESHOLD,
+    ContentRecommender,
+    MFRecommender,
+    build_search_index,
+    popular_movies,
+    search_movies,
+)
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
     TMDBClient,
@@ -796,6 +803,19 @@ p, span, label { color: var(--text); }
   margin: -4px 0 8px;
 }
 
+.match-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(229, 9, 20, 0.16);
+  border: 1px solid rgba(229, 9, 20, 0.4);
+  color: #FFB4B8;
+  font-size: 0.68rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
 /* Streamlit controls polish */
 .stTextInput input {
   background: var(--bg-secondary) !important;
@@ -1338,6 +1358,12 @@ def get_ml_info(_ratings, _movies):
     return info
 
 
+@st.cache_resource(show_spinner=False)
+def get_search_index(_movies):
+    """Precompute normalized title index once for fast fuzzy MovieLens search."""
+    return build_search_index(_movies)
+
+
 def genre_names(movie, id_to_name):
     return [id_to_name[g] for g in movie.get("genre_ids", []) if g in id_to_name]
 
@@ -1694,6 +1720,7 @@ else:
     (ratings, movies), links = get_movielens()
     svd, content = get_models(ratings, movies)
     ml_info = get_ml_info(ratings, movies)
+    search_index = get_search_index(movies)
 
     sub_rec, sub_sim, sub_pop = st.tabs(
         ["Personal Recommendations", "Similar Movies", "Popular Movies"]
@@ -1714,12 +1741,18 @@ else:
                     "Enter a full or partial title (case, spacing, and punctuation insensitive) to find movies and view posters.",
                 )
             else:
-                all_matches = search_movies(movies, query)
+                all_matches = search_movies(
+                    movies,
+                    query,
+                    threshold=FUZZY_MATCH_THRESHOLD,
+                    search_index=search_index,
+                )
                 total_matches = len(all_matches)
                 if total_matches == 0:
                     render_empty_state(
-                        "No matching MovieLens title",
-                        f"No match found for '{query}'. Try a shorter keyword or check your spelling.",
+                        "No sufficiently similar movies found",
+                        f"No MovieLens title reached at least {FUZZY_MATCH_THRESHOLD}% similarity for '{query}'. "
+                        "Try a clearer title or check your spelling.",
                     )
                 else:
                     show_all = False
@@ -1731,7 +1764,7 @@ else:
                     displayed = all_matches if show_all else all_matches.head(20)
                     st.markdown(
                         f'<div class="match-count">Showing {len(displayed)} of {total_matches} '
-                        f'match{"es" if total_matches != 1 else ""}</div>',
+                        f'match{"es" if total_matches != 1 else ""} (≥ {FUZZY_MATCH_THRESHOLD}% similarity)</div>',
                         unsafe_allow_html=True,
                     )
                     displayed_ids = [int(mid) for mid in displayed["movieId"]]
@@ -1749,13 +1782,15 @@ else:
                             meta_parts.append(year_txt)
                         meta_parts.append(", ".join(genres_list) if genres_list else "Genre N/A")
                         meta_line = html.escape(" · ".join(meta_parts))
+                        sim_pct = int(round(float(row["similarity"])))
                         safe_row_title = html.escape(str(row["title"]))
                         with st.container(border=True):
                             c0, c1, c2 = st.columns([0.85, 2.55, 2.2], vertical_alignment="center")
                             with c0:
                                 render_search_poster(poster_url, row["title"])
                             c1.markdown(
-                                f"**{safe_row_title}**  \n"
+                                f"**{safe_row_title}** "
+                                f"<span class='match-badge'>{sim_pct}% match</span>  \n"
                                 f"<span style='color:#A1A1AA;font-size:0.8rem'>{meta_line}</span>",
                                 unsafe_allow_html=True,
                             )
@@ -1828,8 +1863,9 @@ else:
             title = content.find_title(q)
             if title is None:
                 render_empty_state(
-                    "No movie found",
-                    f"Could not match '{q}' in the MovieLens catalog. Try another title.",
+                    "No sufficiently similar movies found",
+                    f"No MovieLens title reached at least {FUZZY_MATCH_THRESHOLD}% similarity for '{q}'. "
+                    "Try a clearer title or check your spelling.",
                 )
             else:
                 section_header(

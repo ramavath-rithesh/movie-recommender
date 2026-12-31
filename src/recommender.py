@@ -10,6 +10,7 @@ Run `python src/recommender.py` to compare the models on MovieLens.
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -19,9 +20,14 @@ from sklearn.metrics.pairwise import cosine_similarity
 from data_loader import load_data
 
 RANDOM_STATE = 42
+FUZZY_MATCH_THRESHOLD = 75
 _YEAR_SUFFIX_RE = re.compile(r"\s*\(\d{4}\)\s*$")
 _TRAILING_ARTICLE_RE = re.compile(r"^(.+),\s*(the|a|an)(?=\s*\(|\s*$)", re.IGNORECASE)
+_PAREN_TEXT_RE = re.compile(r"\s*\([^)]*\)\s*")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_STOP_WORDS = frozenset(
+    {"the", "a", "an", "of", "in", "on", "to", "at", "by", "is", "it", "and", "or", "for", "de", "la", "le"}
+)
 
 
 def _strip_accents(text):
@@ -36,76 +42,158 @@ def _normalize_text(text):
     return _NON_ALNUM_RE.sub(" ", cleaned).strip()
 
 
-def _title_variants(title):
-    """Return (raw_norm, reordered_norm, compact_norm) for MovieLens title matching."""
-    raw = str(title or "").strip()
-    no_year = _YEAR_SUFFIX_RE.sub("", raw).strip()
+def _title_variants_meta(title):
+    """Return precomputed normalized variants (raw, reordered, base without parentheticals)."""
+    no_year = _YEAR_SUFFIX_RE.sub("", str(title or "")).strip()
     reordered = _TRAILING_ARTICLE_RE.sub(r"\2 \1", no_year)
-    raw_norm = _normalize_text(no_year)
-    reordered_norm = _normalize_text(reordered)
-    # Compact form lets "spiderman" match "Spider-Man"
-    compact_norm = raw_norm.replace(" ", "")
-    reordered_compact = reordered_norm.replace(" ", "")
-    full_norm = _normalize_text(raw)
-    return raw_norm, reordered_norm, compact_norm, reordered_compact, full_norm
+    base = _PAREN_TEXT_RE.sub(" ", reordered).strip()
+    seen = set()
+    meta = []
+    for candidate in (reordered, no_year, base):
+        norm = _normalize_text(candidate)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        tokens = norm.split()
+        content_tokens = [tok for tok in tokens if tok not in _STOP_WORDS]
+        pairs = [
+            tokens[i] + tokens[i + 1]
+            for i in range(len(tokens) - 1)
+            if tokens[i] not in _STOP_WORDS and tokens[i + 1] not in _STOP_WORDS
+        ]
+        meta.append((norm, norm.replace(" ", ""), tokens, content_tokens, pairs))
+    return tuple(meta)
 
 
-def _match_rank(query_norm, query_compact, query_tokens, title):
-    """Return sort rank tuple if `title` matches the query, else None."""
-    raw_norm, reordered_norm, compact_norm, reordered_compact, full_norm = _title_variants(title)
-    if query_norm in (raw_norm, reordered_norm):
-        tier = 0
-    elif raw_norm.startswith(query_norm) or reordered_norm.startswith(query_norm):
-        tier = 1
-    elif query_norm in raw_norm or query_norm in reordered_norm or query_norm in full_norm:
-        tier = 2
-    elif len(query_compact) >= 3 and (
-        query_compact in compact_norm or query_compact in reordered_compact
-    ):
-        tier = 3
-    elif query_tokens and all(tok in full_norm.split() or tok in full_norm for tok in query_tokens):
-        tier = 4
-    else:
-        return None
-    return (tier, len(reordered_norm))
+def _fast_similarity(a, b, threshold):
+    """Return SequenceMatcher percentage (0-100) using cheap upper-bound pruning."""
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return 0.0
+    if 200.0 * min(la, lb) / (la + lb) < threshold:
+        return 0.0
+    matcher = SequenceMatcher(None, a, b)
+    if matcher.real_quick_ratio() * 100.0 < threshold:
+        return 0.0
+    if matcher.quick_ratio() * 100.0 < threshold:
+        return 0.0
+    return matcher.ratio() * 100.0
 
 
-def search_movies(movies, query, limit=None):
-    """Case- and punctuation-insensitive partial search over the full MovieLens catalog.
+def _fuzzy_score(query_norm, query_compact, query_tokens, query_content, query_content_str, variants_meta, threshold):
+    """Return (best_similarity, full_title_similarity) across normalized title variants."""
+    best = 0.0
+    best_full = 0.0
+    q_len = len(query_tokens)
+    q_content_len = len(query_content)
+    has_stopword = any(tok in _STOP_WORDS for tok in query_tokens)
 
-    Handles trailing MovieLens articles (e.g. "Matrix, The (1999)" matches "The Matrix"),
-    accents, hyphens, and partial/multi-word queries. Results are deduplicated by movieId
-    and ordered by match relevance.
-    """
-    if movies is None or movies.empty or not isinstance(query, str):
-        return movies.iloc[0:0].copy() if movies is not None else movies
-    query_norm = _normalize_text(query)
-    if not query_norm:
-        return movies.iloc[0:0].copy()
-    query_compact = query_norm.replace(" ", "")
-    query_tokens = query_norm.split()
+    for norm, compact, tokens, content_tokens, pairs in variants_meta:
+        if query_norm == norm or query_compact == compact:
+            return 100.0, 100.0
 
-    scored = []
+        full_r = _fast_similarity(query_norm, norm, 0.0)
+        if full_r > best_full:
+            best_full = full_r
+        if full_r >= threshold and full_r > best:
+            best = full_r
+
+        compact_r = _fast_similarity(query_compact, compact, threshold)
+        if compact_r > best:
+            best = compact_r
+
+        # Content-token sliding window: lets "Avengrs" hit "The Avengers" / "Avengers: Age of Ultron"
+        # and "Batmn" hit "Batman Begins" without stop words inflating unrelated titles.
+        if q_content_len:
+            if q_content_len <= len(content_tokens):
+                for i in range(len(content_tokens) - q_content_len + 1):
+                    win = " ".join(content_tokens[i : i + q_content_len])
+                    rw = _fast_similarity(query_content_str, win, threshold)
+                    if rw > best:
+                        best = rw
+            # Merged non-stopword pairs let "Spidermn" hit "Spider-Man"
+            if q_content_len == 1 and len(query_content[0]) >= 4:
+                q_tok = query_content[0]
+                for pair in pairs:
+                    rp = _fast_similarity(q_tok, pair, threshold)
+                    if rp > best:
+                        best = rp
+
+        # Full article+content window (e.g. "The Matrix" in "The Matrix Reloaded")
+        if q_len > 1 and q_len <= len(tokens):
+            for i in range(len(tokens) - q_len + 1):
+                win_toks = tokens[i : i + q_len]
+                if q_content_len and has_stopword:
+                    win_content = " ".join(t for t in win_toks if t not in _STOP_WORDS)
+                    if _fast_similarity(query_content_str, win_content, threshold) < threshold:
+                        continue
+                rw = _fast_similarity(query_norm, " ".join(win_toks), threshold)
+                if rw > best:
+                    best = rw
+
+    return best, best_full
+
+
+def build_search_index(movies):
+    """Precompute deduplicated normalized title metadata for fast fuzzy search."""
+    if movies is None or movies.empty:
+        return []
+    index = []
     seen_ids = set()
     for pos, row in enumerate(movies.itertuples(index=False)):
         mid = int(row.movieId)
         if mid in seen_ids:
             continue
-        rank = _match_rank(query_norm, query_compact, query_tokens, row.title)
-        if rank is None:
-            continue
         seen_ids.add(mid)
         year_val = getattr(row, "year", None)
         try:
-            year_num = int(year_val)
-            year_sort = -year_num
+            year_sort = -int(year_val)
         except (TypeError, ValueError):
             year_sort = 0
-        scored.append((rank[0], rank[1], year_sort, mid, pos))
+        meta = _title_variants_meta(row.title)
+        if meta:
+            index.append((pos, mid, year_sort, meta))
+    return index
+
+
+def search_movies(movies, query, threshold=FUZZY_MATCH_THRESHOLD, limit=None, search_index=None):
+    """Fuzzy search across the full MovieLens catalog, keeping only matches >= threshold.
+
+    Handles typos, missing/extra/swapped characters, case, accents, punctuation, spacing,
+    and trailing MovieLens articles (e.g. "Matrix, The (1999)"). Returns a DataFrame sorted
+    by descending similarity with a `similarity` column (0.0-100.0).
+    """
+    if movies is None or movies.empty or not isinstance(query, str):
+        empty = movies.iloc[0:0].copy() if movies is not None else movies
+        if empty is not None:
+            empty["similarity"] = []
+        return empty
+    query_norm = _normalize_text(query)
+    if not query_norm:
+        empty = movies.iloc[0:0].copy()
+        empty["similarity"] = []
+        return empty
+
+    query_compact = query_norm.replace(" ", "")
+    query_tokens = query_norm.split()
+    query_content = [tok for tok in query_tokens if tok not in _STOP_WORDS]
+    query_content_str = " ".join(query_content)
+    index = search_index if search_index is not None else build_search_index(movies)
+    min_score = float(threshold)
+
+    scored = []
+    for pos, mid, year_sort, meta in index:
+        score, full_score = _fuzzy_score(
+            query_norm, query_compact, query_tokens, query_content, query_content_str, meta, min_score
+        )
+        if score >= min_score:
+            scored.append((-round(score, 1), -round(full_score, 1), len(meta[0][0]), year_sort, mid, pos, round(score, 1)))
 
     scored.sort()
-    indices = [item[4] for item in (scored[:limit] if limit is not None else scored)]
-    return movies.iloc[indices].reset_index(drop=True)
+    selected = scored[:limit] if limit is not None else scored
+    result = movies.iloc[[item[5] for item in selected]].copy().reset_index(drop=True)
+    result["similarity"] = [item[6] for item in selected]
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -142,8 +230,8 @@ class ContentRecommender:
         self.matrix = TfidfVectorizer(token_pattern=r"[^ ]+").fit_transform(text)
         self.title_to_idx = {t.lower(): i for i, t in enumerate(self.movies["title"])}
 
-    def find_title(self, query):
-        """Return the best matching MovieLens title (case/punctuation-insensitive), or None."""
+    def find_title(self, query, threshold=FUZZY_MATCH_THRESHOLD):
+        """Return the closest matching MovieLens title >= threshold, or None."""
         if not isinstance(query, str):
             return None
         query_norm = _normalize_text(query)
@@ -151,11 +239,21 @@ class ContentRecommender:
             return None
         query_compact = query_norm.replace(" ", "")
         query_tokens = query_norm.split()
+        query_content = [tok for tok in query_tokens if tok not in _STOP_WORDS]
+        query_content_str = " ".join(query_content)
+        min_score = float(threshold)
         best = None
         for title in self.title_to_idx:
-            rank = _match_rank(query_norm, query_compact, query_tokens, title)
-            if rank is not None and (best is None or rank < best[0]):
-                best = (rank, title)
+            meta = _title_variants_meta(title)
+            if not meta:
+                continue
+            score, full_score = _fuzzy_score(
+                query_norm, query_compact, query_tokens, query_content, query_content_str, meta, min_score
+            )
+            if score >= min_score:
+                key = (-round(score, 1), -round(full_score, 1), len(meta[0][0]))
+                if best is None or key < best[0]:
+                    best = (key, title)
         return best[1] if best is not None else None
 
     def similar_to(self, title, n=10):
