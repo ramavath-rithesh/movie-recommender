@@ -21,7 +21,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
-from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
+from recommender import ContentRecommender, MFRecommender, popular_movies, search_movies  # noqa: E402
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
     TMDBClient,
@@ -759,6 +759,43 @@ p, span, label { color: var(--text); }
   margin-bottom: 12px;
 }
 
+.search-poster, .search-poster-ph {
+  width: 54px;
+  height: 81px;
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  display: block;
+  flex-shrink: 0;
+}
+
+.search-poster {
+  object-fit: cover;
+  background: #12151E;
+}
+
+.search-poster-ph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 4px;
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--text-muted);
+  background: radial-gradient(circle at 30% 20%, rgba(229, 9, 20, 0.22), transparent 60%),
+              linear-gradient(160deg, #1E2230, #0F1118);
+}
+
+.match-count {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin: -4px 0 8px;
+}
+
 /* Streamlit controls polish */
 .stTextInput input {
   background: var(--bg-secondary) !important;
@@ -1307,16 +1344,7 @@ def genre_names(movie, id_to_name):
 
 def movielens_cards(movie_ids, ml_info, links):
     """Cards for MovieLens movies, enriched with TMDB artwork and details when a key is set."""
-    posters = {}
-    if TMDB_KEY:
-        tmdb_ids = {mid: links[mid] for mid in movie_ids if mid in links}
-        unique_tmdb_ids = tuple(sorted(set(tmdb_ids.values())))
-        if unique_tmdb_ids:
-            try:
-                fetched = tmdb_details(TMDB_KEY, unique_tmdb_ids)
-            except TMDBError:
-                fetched = {}
-            posters = {mid: fetched[t] for mid, t in tmdb_ids.items() if t in fetched}
+    posters = movielens_posters(movie_ids, links)
     cards = []
     for mid in movie_ids:
         card = dict(ml_info[mid])
@@ -1339,6 +1367,39 @@ def movielens_cards(movie_ids, ml_info, links):
 def thumb(movie_poster):
     if movie_poster:
         st.image(movie_poster, width=52)
+
+
+def movielens_posters(movie_ids, links):
+    """Return {movieId: tmdb_details_dict} using cached TMDB lookups."""
+    if not TMDB_KEY or not movie_ids:
+        return {}
+    tmdb_ids = {int(mid): links[int(mid)] for mid in movie_ids if int(mid) in links}
+    unique_tmdb_ids = tuple(sorted(set(tmdb_ids.values())))
+    if not unique_tmdb_ids:
+        return {}
+    try:
+        fetched = tmdb_details(TMDB_KEY, unique_tmdb_ids)
+    except TMDBError:
+        fetched = {}
+    return {mid: fetched[t] for mid, t in tmdb_ids.items() if t in fetched}
+
+
+def render_search_poster(poster_url, title):
+    """Render a consistent 2:3 poster thumbnail or clean CineVault fallback placeholder."""
+    safe_url = _safe_image_url(poster_url)
+    safe_title = html.escape(str(title or "Untitled"))
+    if safe_url:
+        st.markdown(
+            f'<img class="search-poster" loading="lazy" '
+            f'src="{html.escape(safe_url, quote=True)}" alt="{safe_title}">',
+            unsafe_allow_html=True,
+        )
+    else:
+        short_label = html.escape(str(title or "No Poster")[:24])
+        st.markdown(
+            f'<div class="search-poster-ph" title="{safe_title}">{short_label}</div>',
+            unsafe_allow_html=True,
+        )
 
 
 NO_KEY_HELP = (
@@ -1639,48 +1700,88 @@ else:
     )
 
     with sub_rec:
-        left, right = st.columns([1.08, 1], gap="large")
+        left, right = st.columns([1.15, 0.95], gap="large")
         with left:
             st.markdown("#### 1. Rate Movies You Have Seen")
             query = st.text_input(
                 "Search the MovieLens catalog",
-                placeholder="e.g. matrix, inception, toy story...",
+                placeholder="e.g. The Matrix, Paradise, Spider-Man, toy story...",
                 key="ml_query",
             )
-            if query:
-                matches = movies[movies["title"].str.contains(query, case=False, regex=False)].head(20)
-                if matches.empty:
+            if not query or not query.strip():
+                render_empty_state(
+                    "Search the full MovieLens catalog",
+                    "Enter a full or partial title (case, spacing, and punctuation insensitive) to find movies and view posters.",
+                )
+            else:
+                all_matches = search_movies(movies, query)
+                total_matches = len(all_matches)
+                if total_matches == 0:
                     render_empty_state(
                         "No matching MovieLens title",
-                        f"No match found for '{query}'. Try a shorter keyword.",
+                        f"No match found for '{query}'. Try a shorter keyword or check your spelling.",
                     )
-                for _, row in matches.iterrows():
-                    with st.container(border=True):
-                        c1, c2 = st.columns([2.9, 2.5], vertical_alignment="center")
-                        genres_str = html.escape(", ".join(row["genres"]) if row["genres"] else "Genre N/A")
-                        safe_row_title = html.escape(row["title"])
-                        c1.markdown(
-                            f"**{safe_row_title}**  \n"
-                            f"<span style='color:#A1A1AA;font-size:0.8rem'>{genres_str}</span>",
-                            unsafe_allow_html=True,
+                else:
+                    show_all = False
+                    if total_matches > 20:
+                        show_all = st.checkbox(
+                            f"Show all {total_matches} matching movies",
+                            key="ml_show_all",
                         )
-                        rating = c2.select_slider(
-                            "Rating",
-                            options=RATING_OPTIONS,
-                            value=4,
-                            key=f"r{row['movieId']}",
-                            label_visibility="collapsed",
-                        )
-                        if c2.button("Add Rating", key=f"a{row['movieId']}", use_container_width=True):
-                            st.session_state.my_ratings[int(row["movieId"])] = rating
-                            st.rerun()
+                    displayed = all_matches if show_all else all_matches.head(20)
+                    st.markdown(
+                        f'<div class="match-count">Showing {len(displayed)} of {total_matches} '
+                        f'match{"es" if total_matches != 1 else ""}</div>',
+                        unsafe_allow_html=True,
+                    )
+                    displayed_ids = [int(mid) for mid in displayed["movieId"]]
+                    search_posters = movielens_posters(displayed_ids, links)
+
+                    for _, row in displayed.iterrows():
+                        mid = int(row["movieId"])
+                        extra = search_posters.get(mid) or {}
+                        poster_url = extra.get("poster") or extra.get("poster_small")
+                        year_val = row["year"]
+                        year_txt = "" if pd.isna(year_val) else str(int(year_val))
+                        genres_list = [g for g in (row["genres"] or []) if isinstance(g, str) and g]
+                        meta_parts = []
+                        if year_txt:
+                            meta_parts.append(year_txt)
+                        meta_parts.append(", ".join(genres_list) if genres_list else "Genre N/A")
+                        meta_line = html.escape(" · ".join(meta_parts))
+                        safe_row_title = html.escape(str(row["title"]))
+                        with st.container(border=True):
+                            c0, c1, c2 = st.columns([0.85, 2.55, 2.2], vertical_alignment="center")
+                            with c0:
+                                render_search_poster(poster_url, row["title"])
+                            c1.markdown(
+                                f"**{safe_row_title}**  \n"
+                                f"<span style='color:#A1A1AA;font-size:0.8rem'>{meta_line}</span>",
+                                unsafe_allow_html=True,
+                            )
+                            rating = c2.select_slider(
+                                "Rating",
+                                options=RATING_OPTIONS,
+                                value=4,
+                                key=f"r{mid}",
+                                label_visibility="collapsed",
+                            )
+                            if c2.button("Add Rating", key=f"a{mid}", use_container_width=True):
+                                st.session_state.my_ratings[mid] = rating
+                                st.rerun()
 
         with right:
             st.markdown("#### 2. Your Ratings")
             if st.session_state.my_ratings:
+                rated_ids = list(st.session_state.my_ratings.keys())
+                rated_posters = movielens_posters(rated_ids, links)
                 for mid, r in list(st.session_state.my_ratings.items()):
+                    extra = rated_posters.get(int(mid)) or {}
+                    poster_url = extra.get("poster") or extra.get("poster_small")
                     with st.container(border=True):
-                        c1, c2 = st.columns([4.6, 1], vertical_alignment="center")
+                        c0, c1, c2 = st.columns([0.9, 3.8, 1.1], vertical_alignment="center")
+                        with c0:
+                            render_search_poster(poster_url, ml_info[mid]["title"])
                         safe_ml_title = html.escape(ml_info[mid]["title"])
                         c1.markdown(
                             f"**{safe_ml_title}**  \n"

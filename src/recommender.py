@@ -8,6 +8,9 @@ Three approaches, from simple to strong:
 Run `python src/recommender.py` to compare the models on MovieLens.
 """
 
+import re
+import unicodedata
+
 import numpy as np
 from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -16,6 +19,93 @@ from sklearn.metrics.pairwise import cosine_similarity
 from data_loader import load_data
 
 RANDOM_STATE = 42
+_YEAR_SUFFIX_RE = re.compile(r"\s*\(\d{4}\)\s*$")
+_TRAILING_ARTICLE_RE = re.compile(r"^(.+),\s*(the|a|an)(?=\s*\(|\s*$)", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _strip_accents(text):
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    )
+
+
+def _normalize_text(text):
+    """Lowercase, strip accents, and collapse punctuation/whitespace to single spaces."""
+    cleaned = _strip_accents(str(text)).lower()
+    return _NON_ALNUM_RE.sub(" ", cleaned).strip()
+
+
+def _title_variants(title):
+    """Return (raw_norm, reordered_norm, compact_norm) for MovieLens title matching."""
+    raw = str(title or "").strip()
+    no_year = _YEAR_SUFFIX_RE.sub("", raw).strip()
+    reordered = _TRAILING_ARTICLE_RE.sub(r"\2 \1", no_year)
+    raw_norm = _normalize_text(no_year)
+    reordered_norm = _normalize_text(reordered)
+    # Compact form lets "spiderman" match "Spider-Man"
+    compact_norm = raw_norm.replace(" ", "")
+    reordered_compact = reordered_norm.replace(" ", "")
+    full_norm = _normalize_text(raw)
+    return raw_norm, reordered_norm, compact_norm, reordered_compact, full_norm
+
+
+def _match_rank(query_norm, query_compact, query_tokens, title):
+    """Return sort rank tuple if `title` matches the query, else None."""
+    raw_norm, reordered_norm, compact_norm, reordered_compact, full_norm = _title_variants(title)
+    if query_norm in (raw_norm, reordered_norm):
+        tier = 0
+    elif raw_norm.startswith(query_norm) or reordered_norm.startswith(query_norm):
+        tier = 1
+    elif query_norm in raw_norm or query_norm in reordered_norm or query_norm in full_norm:
+        tier = 2
+    elif len(query_compact) >= 3 and (
+        query_compact in compact_norm or query_compact in reordered_compact
+    ):
+        tier = 3
+    elif query_tokens and all(tok in full_norm.split() or tok in full_norm for tok in query_tokens):
+        tier = 4
+    else:
+        return None
+    return (tier, len(reordered_norm))
+
+
+def search_movies(movies, query, limit=None):
+    """Case- and punctuation-insensitive partial search over the full MovieLens catalog.
+
+    Handles trailing MovieLens articles (e.g. "Matrix, The (1999)" matches "The Matrix"),
+    accents, hyphens, and partial/multi-word queries. Results are deduplicated by movieId
+    and ordered by match relevance.
+    """
+    if movies is None or movies.empty or not isinstance(query, str):
+        return movies.iloc[0:0].copy() if movies is not None else movies
+    query_norm = _normalize_text(query)
+    if not query_norm:
+        return movies.iloc[0:0].copy()
+    query_compact = query_norm.replace(" ", "")
+    query_tokens = query_norm.split()
+
+    scored = []
+    seen_ids = set()
+    for pos, row in enumerate(movies.itertuples(index=False)):
+        mid = int(row.movieId)
+        if mid in seen_ids:
+            continue
+        rank = _match_rank(query_norm, query_compact, query_tokens, row.title)
+        if rank is None:
+            continue
+        seen_ids.add(mid)
+        year_val = getattr(row, "year", None)
+        try:
+            year_num = int(year_val)
+            year_sort = -year_num
+        except (TypeError, ValueError):
+            year_sort = 0
+        scored.append((rank[0], rank[1], year_sort, mid, pos))
+
+    scored.sort()
+    indices = [item[4] for item in (scored[:limit] if limit is not None else scored)]
+    return movies.iloc[indices].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -53,12 +143,20 @@ class ContentRecommender:
         self.title_to_idx = {t.lower(): i for i, t in enumerate(self.movies["title"])}
 
     def find_title(self, query):
-        """Return the first title containing `query` (case-insensitive), or None."""
-        q = query.lower()
+        """Return the best matching MovieLens title (case/punctuation-insensitive), or None."""
+        if not isinstance(query, str):
+            return None
+        query_norm = _normalize_text(query)
+        if not query_norm:
+            return None
+        query_compact = query_norm.replace(" ", "")
+        query_tokens = query_norm.split()
+        best = None
         for title in self.title_to_idx:
-            if q in title:
-                return title
-        return None
+            rank = _match_rank(query_norm, query_compact, query_tokens, title)
+            if rank is not None and (best is None or rank < best[0]):
+                best = (rank, title)
+        return best[1] if best is not None else None
 
     def similar_to(self, title, n=10):
         idx = self.title_to_idx.get(title.lower())

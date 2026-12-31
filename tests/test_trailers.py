@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import tmdb_client  # noqa: E402
-from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
+from recommender import ContentRecommender, MFRecommender, popular_movies, search_movies  # noqa: E402
 from tmdb_client import (  # noqa: E402
     TMDBClient,
     TMDBError,
@@ -711,6 +711,99 @@ class TestAppAndRecommendations(unittest.TestCase):
         self.assertEqual(len(mf_over), 2)
         self.assertEqual(mf.recommend_for_ratings({1: 5.0}, n=0, min_ratings=1), [])
         self.assertEqual(mf.recommend_for_ratings({1: 5.0}, n=5, min_ratings=999), [])
+
+    def test_search_movies_handles_articles_case_punctuation_and_dedup(self):
+        catalog = pd.DataFrame(
+            {
+                "movieId": [2571, 2571, 6365, 523, 3456, 5349, 527, 4973, 1, 999],
+                "title": [
+                    "Matrix, The (1999)",
+                    "Matrix, The (1999)",
+                    "Matrix Reloaded, The (2003)",
+                    "Ruby in Paradise (1993)",
+                    "Color of Paradise, The (Rang-e khoda) (1999)",
+                    "Spider-Man (2002)",
+                    "Schindler's List (1993)",
+                    "Amélie (2001)",
+                    "Toy Story (1995)",
+                    "Missing Year Film",
+                ],
+                "genres": [
+                    ["Action", "Sci-Fi"],
+                    ["Action", "Sci-Fi"],
+                    ["Action", "Sci-Fi"],
+                    ["Drama"],
+                    ["Drama"],
+                    ["Action", "Adventure"],
+                    ["Drama", "War"],
+                    ["Comedy", "Romance"],
+                    ["Adventure", "Animation"],
+                    ["Drama"],
+                ],
+                "year": pd.array([1999, 1999, 2003, 1993, 1999, 2002, 1993, 2001, 1995, pd.NA], dtype="Int64"),
+            }
+        )
+
+        # Trailing article reordering ("The Matrix" matches "Matrix, The (1999)" first and "The Matrix Reloaded" second) and deduplication
+        matrix_res = search_movies(catalog, "The Matrix")
+        self.assertEqual(list(matrix_res["movieId"]), [2571, 6365])
+
+        # Different capitalization and whitespace
+        self.assertEqual(list(search_movies(catalog, "  tHe   mAtRiX  ")["movieId"]), [2571, 6365])
+
+        # Partial title across all matching records
+        mat_partial = search_movies(catalog, "matr")
+        self.assertEqual(list(mat_partial["movieId"]), [2571, 6365])
+
+        # Paradise query
+        paradise = search_movies(catalog, "Paradise")
+        self.assertEqual(set(paradise["movieId"]), {523, 3456})
+
+        # Punctuation / hyphen / apostrophe / diacritics
+        self.assertEqual(list(search_movies(catalog, "Spiderman")["movieId"]), [5349])
+        self.assertEqual(list(search_movies(catalog, "Spider-Man")["movieId"]), [5349])
+        self.assertEqual(list(search_movies(catalog, "Schindlers List")["movieId"]), [527])
+        self.assertEqual(list(search_movies(catalog, "Amelie")["movieId"]), [4973])
+
+        # Missing year (pd.NA) handled cleanly
+        self.assertEqual(list(search_movies(catalog, "Missing Year")["movieId"]), [999])
+
+        # Empty and no-result queries
+        self.assertTrue(search_movies(catalog, "   ").empty)
+        self.assertTrue(search_movies(catalog, "zzzz-no-such-movie").empty)
+
+        # ContentRecommender.find_title uses the same normalized matching
+        content = ContentRecommender(catalog.drop_duplicates(subset=["movieId"]))
+        self.assertEqual(content.find_title("The Matrix"), "matrix, the (1999)")
+        self.assertEqual(content.find_title("Spiderman"), "spider-man (2002)")
+        self.assertEqual(content.find_title("Amelie"), "amélie (2001)")
+        self.assertIsNone(content.find_title("   "))
+
+    def test_search_movies_on_real_movielens_dataset_if_present(self):
+        from data_loader import DEFAULT_DATA_DIR, load_data, load_links
+
+        if not (DEFAULT_DATA_DIR / "movies.csv").exists():
+            self.skipTest("MovieLens dataset not present")
+        _, movies = load_data(DEFAULT_DATA_DIR, download=False)
+        links = load_links(DEFAULT_DATA_DIR)
+
+        paradise = search_movies(movies, "Paradise")
+        self.assertGreaterEqual(len(paradise), 17)
+        self.assertEqual(paradise["movieId"].nunique(), len(paradise))
+
+        the_matrix = search_movies(movies, "The Matrix")
+        self.assertIn(2571, set(the_matrix["movieId"]))
+        self.assertEqual(links.get(2571), 603)
+        self.assertEqual(int(the_matrix.iloc[0]["movieId"]), 2571)
+
+        spider = search_movies(movies, "Spiderman")
+        self.assertIn(5349, set(spider["movieId"]))
+
+        # Verify catalog includes movies without TMDB mappings (searchable without crashing)
+        unmapped = movies[~movies["movieId"].isin(links)]
+        self.assertGreater(len(unmapped), 0)
+        sample_title = unmapped.iloc[0]["title"]
+        self.assertFalse(search_movies(movies, sample_title).empty)
 
 
 if __name__ == "__main__":
