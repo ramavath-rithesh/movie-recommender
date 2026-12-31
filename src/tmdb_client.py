@@ -16,15 +16,17 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from urllib.parse import quote, quote_plus
+from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 import requests
 
 BASE_URL = "https://api.themoviedb.org/3"
 IMAGE_URL = "https://image.tmdb.org/t/p/w342"
 THUMB_URL = "https://image.tmdb.org/t/p/w92"
+BACKDROP_URL = "https://image.tmdb.org/t/p/w1280"
 YOUTUBE_WATCH_URL = "https://www.youtube.com/watch?v="
 YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query="
+YOUTUBE_HOSTS = frozenset({"www.youtube.com", "youtube.com", "m.youtube.com"})
 
 # Movie details and trailers never change much, so keep them for the life of the app
 _DETAILS_CACHE = {}
@@ -69,6 +71,50 @@ def _normalize_movie_id(movie_id):
     return None
 
 
+def is_valid_youtube_watch_url(url):
+    """Return True only for https YouTube /watch URLs with a non-empty video ID."""
+    if not isinstance(url, str):
+        return False
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    parsed = urlparse(stripped)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in YOUTUBE_HOSTS:
+        return False
+    if parsed.path != "/watch":
+        return False
+    video_ids = parse_qs(parsed.query).get("v") or []
+    return bool(video_ids and video_ids[0].strip())
+
+
+def is_valid_youtube_search_url(url):
+    """Return True only for https YouTube /results URLs with a non-empty search_query."""
+    if not isinstance(url, str):
+        return False
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    parsed = urlparse(stripped)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in YOUTUBE_HOSTS:
+        return False
+    if parsed.path != "/results":
+        return False
+    queries = parse_qs(parsed.query).get("search_query") or []
+    return bool(queries and queries[0].strip())
+
+
+def _image_url(base_url, path):
+    """Build a TMDB image URL from a validated relative path, or None if invalid."""
+    if not isinstance(path, str):
+        return None
+    clean = path.strip()
+    if not clean or not clean.startswith("/") or ".." in clean:
+        return None
+    if any(ch.isspace() or ch in "\"'()<>\\" or ord(ch) < 32 for ch in clean):
+        return None
+    return f"{base_url}{clean}"
+
+
 def youtube_trailer_search_url(title, year=None):
     """Build a YouTube search URL for finding an official trailer by movie title."""
     if not isinstance(title, str):
@@ -106,7 +152,7 @@ def _select_trailer_candidates(videos):
         if not isinstance(raw_key, str):
             continue
         key = raw_key.strip()
-        if not key or key in official_set:
+        if not key or any(ch.isspace() or ord(ch) < 32 for ch in key) or key in official_set:
             continue
         if video.get("official") is True:
             if key in other_set:
@@ -143,6 +189,7 @@ def normalize(movie):
     """Turn a raw TMDB movie into a small, predictable dict."""
     release = movie.get("release_date") or ""
     poster = movie.get("poster_path")
+    backdrop = movie.get("backdrop_path")
     genre_ids = movie.get("genre_ids") or [g["id"] for g in movie.get("genres", [])]
     return {
         "id": movie["id"],
@@ -150,8 +197,9 @@ def normalize(movie):
         "year": release[:4],
         "release_date": release,
         "overview": movie.get("overview") or "",
-        "poster": f"{IMAGE_URL}{poster}" if poster else None,
-        "poster_small": f"{THUMB_URL}{poster}" if poster else None,
+        "poster": _image_url(IMAGE_URL, poster),
+        "poster_small": _image_url(THUMB_URL, poster),
+        "backdrop": _image_url(BACKDROP_URL, backdrop),
         "language": movie.get("original_language") or "",
         "rating": movie.get("vote_average") or 0.0,
         "votes": movie.get("vote_count") or 0,

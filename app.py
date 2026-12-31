@@ -2,16 +2,18 @@
 
 Run with:  streamlit run app.py
 
-Tabs:
-    1. Worldwide picks  - rate any movie from TMDB, get recommendations (needs TMDB key)
-    2. Latest releases  - new movies from any country (needs TMDB key)
-    3. MovieLens model  - our own matrix factorization model on MovieLens data
+Sections:
+    1. Discover         - featured cinematic hero, trending releases, popular classics
+    2. Worldwide Picks  - rate any movie from TMDB, get recommendations (needs TMDB key)
+    3. Latest Releases  - filterable new releases from any country (needs TMDB key)
+    4. MovieLens Studio - matrix factorization, content similarity, and popularity baseline
 """
 
 import html
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pandas as pd
 import streamlit as st
@@ -22,128 +24,894 @@ from data_loader import DEFAULT_DATA_DIR, load_data, load_links  # noqa: E402
 from recommender import ContentRecommender, MFRecommender, popular_movies  # noqa: E402
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
-    YOUTUBE_SEARCH_URL,
-    YOUTUBE_WATCH_URL,
     TMDBClient,
     TMDBError,
     aggregate_recommendations,
+    is_valid_youtube_search_url,
+    is_valid_youtube_watch_url,
     youtube_trailer_search_url,
 )
 
 RATING_OPTIONS = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
+NAV_ITEMS = ["Discover", "Worldwide Picks", "Latest Releases", "MovieLens Studio"]
 
-st.set_page_config(page_title="Movie Recommender", page_icon="🎬", layout="wide")
+st.set_page_config(
+    page_title="CineVault — Movie Recommender",
+    page_icon=":material/movie:",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 # ---------------------------------------------------------------------------
-# Design: all colours and sizes live here, so it is easy to restyle
+# Design system: dark cinematic streaming theme
 # ---------------------------------------------------------------------------
 CSS = """
 <style>
-.block-container { padding-top: 2rem; max-width: 1250px; }
-.hero { padding: 2.2rem 2.4rem; border-radius: 22px; margin-bottom: 1.4rem;
-  background: linear-gradient(120deg, #1b1f3b 0%, #4b1f7a 55%, #e50914 130%);
-  box-shadow: 0 10px 30px rgba(0,0,0,.4); }
-.hero h1 { margin: 0; font-size: 2.6rem; line-height: 1.1; }
-.hero p { margin: .5rem 0 0; font-size: 1.05rem; opacity: .85; }
-.hero .pills { margin-top: 1rem; display: flex; gap: .5rem; flex-wrap: wrap; }
-.hero .pills span { background: rgba(255,255,255,.14); padding: 4px 12px;
-  border-radius: 999px; font-size: .82rem; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
-  gap: 20px; margin: .8rem 0 1.5rem; }
-.card { position: relative; display: flex; flex-direction: column; border-radius: 14px;
-  overflow: hidden; background: #151a2e;
-  box-shadow: 0 6px 18px rgba(0,0,0,.4); transition: transform .2s ease, box-shadow .2s ease; }
-.card:hover { transform: translateY(-6px) scale(1.02); box-shadow: 0 14px 30px rgba(0,0,0,.6); }
-.poster-wrap { position: relative; overflow: hidden; }
-.poster { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block; background: #1d2240; }
-.ph { aspect-ratio: 2 / 3; display: flex; align-items: center; justify-content: center;
-  padding: 14px; text-align: center; font-weight: 600;
-  background: linear-gradient(160deg, #2a2f55, #14172b); }
-.badge, .lang { position: absolute; top: 8px; background: rgba(0,0,0,.78);
-  padding: 2px 9px; border-radius: 999px; font-size: .76rem; font-weight: 600; }
-.badge { left: 8px; }
-.lang { right: 8px; letter-spacing: .04em; }
-.over { position: absolute; inset: 0; background: rgba(8,10,20,.93); padding: 14px;
-  font-size: .8rem; line-height: 1.35; opacity: 0; transition: opacity .2s ease; overflow: hidden; }
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@500;700&family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+  --bg: #08090D;
+  --bg-secondary: #11131A;
+  --bg-card: #171A23;
+  --bg-elevated: #1D212D;
+  --accent: #E50914;
+  --accent-hover: #FF4545;
+  --text: #F5F5F7;
+  --text-muted: #A1A1AA;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --radius: 14px;
+  --radius-lg: 20px;
+  --shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-hover: 0 18px 40px rgba(0, 0, 0, 0.72);
+}
+
+html, body, [data-testid="stAppViewContainer"] {
+  background: radial-gradient(circle at 82% -10%, rgba(229, 9, 20, 0.12), transparent 40%),
+              radial-gradient(circle at 10% 0%, rgba(99, 125, 255, 0.08), transparent 36%),
+              var(--bg);
+  color: var(--text);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+[data-testid="stHeader"] {
+  background: rgba(8, 9, 13, 0.72);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+}
+
+[data-testid="stAppViewContainer"] .main .block-container {
+  max-width: 1320px;
+  padding: 1.6rem 2rem 3rem;
+  overflow-x: hidden;
+}
+
+h1, h2, h3, h4 {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  color: var(--text);
+  letter-spacing: -0.02em;
+}
+
+p, span, label { color: var(--text); }
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, #0D0F16 0%, #090A10 100%);
+  border-right: 1px solid var(--border);
+}
+
+[data-testid="stSidebar"] > div:first-child {
+  padding-top: 1.2rem;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 4px 16px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #E50914 0%, #9B060F 100%);
+  box-shadow: 0 6px 18px rgba(229, 9, 20, 0.38);
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-weight: 700;
+  font-size: 1.12rem;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  line-height: 1.1;
+}
+
+.brand-tag {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-top: 2px;
+}
+
+.nav-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 0 6px;
+  margin-bottom: 6px;
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] {
+  gap: 5px;
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 9px 12px;
+  margin: 0;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border);
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+  background: linear-gradient(90deg, rgba(229, 9, 20, 0.22), rgba(229, 9, 20, 0.06));
+  border-color: rgba(229, 9, 20, 0.45);
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
+  display: none;
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label p {
+  font-size: 0.92rem;
+  font-weight: 500;
+  color: #D4D4DC;
+  margin: 0;
+}
+
+[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) p {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.side-stats {
+  margin-top: 22px;
+  padding: 13px;
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+}
+
+.side-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  padding: 5px 0;
+  color: var(--text-muted);
+}
+
+.side-stat-row + .side-stat-row {
+  border-top: 1px solid var(--border);
+}
+
+.side-stat-val {
+  color: var(--text);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.dot-ok { background: #22C55E; box-shadow: 0 0 8px rgba(34, 197, 94, 0.65); }
+.dot-warn { background: #F59E0B; box-shadow: 0 0 8px rgba(245, 158, 11, 0.6); }
+
+.side-foot {
+  margin-top: 18px;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+/* Fade-in entrance */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Cinematic hero banner */
+.hero-banner {
+  position: relative;
+  min-height: 410px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background-color: var(--bg-secondary);
+  background-size: cover;
+  background-position: center 22%;
+  box-shadow: 0 24px 55px rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: flex-end;
+  margin-bottom: 1.1rem;
+  animation: fadeUp 0.45s ease both;
+}
+
+.hero-fallback-bg {
+  background-image:
+    radial-gradient(circle at 80% 25%, rgba(229, 9, 20, 0.34), transparent 46%),
+    radial-gradient(circle at 20% 80%, rgba(79, 70, 229, 0.25), transparent 48%),
+    linear-gradient(135deg, #131622 0%, #0A0B10 100%);
+}
+
+.hero-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(8, 9, 13, 0.96) 0%, rgba(8, 9, 13, 0.84) 44%, rgba(8, 9, 13, 0.26) 100%),
+    linear-gradient(0deg, rgba(8, 9, 13, 0.96) 0%, rgba(8, 9, 13, 0.22) 55%, rgba(8, 9, 13, 0.36) 100%);
+}
+
+.hero-body {
+  position: relative;
+  z-index: 2;
+  padding: 2.6rem 2.8rem;
+  max-width: 670px;
+}
+
+.hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #E4E4EA;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  margin-bottom: 14px;
+}
+
+.hero-eyebrow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(229, 9, 20, 0.9);
+}
+
+.hero-title {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-size: clamp(2rem, 4.1vw, 3.3rem);
+  font-weight: 700;
+  line-height: 1.06;
+  letter-spacing: -0.03em;
+  color: #FFFFFF;
+  margin: 0 0 12px;
+  text-shadow: 0 4px 24px rgba(0, 0, 0, 0.55);
+}
+
+.hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 0.84rem;
+  color: #D4D4DC;
+}
+
+.meta-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-weight: 500;
+  font-size: 0.78rem;
+}
+
+.meta-rating {
+  background: rgba(229, 9, 20, 0.2);
+  border-color: rgba(229, 9, 20, 0.45);
+  color: #FFD1D3;
+  font-weight: 600;
+}
+
+.hero-overview {
+  font-size: 0.98rem;
+  line-height: 1.55;
+  color: #CFCFD8;
+  margin: 0 0 22px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-hero-primary, .btn-hero-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 22px;
+  border-radius: 10px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none !important;
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-hero-primary {
+  background: var(--accent);
+  color: #FFFFFF !important;
+  border: 1px solid var(--accent);
+  box-shadow: 0 8px 24px rgba(229, 9, 20, 0.42);
+}
+
+.btn-hero-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px rgba(229, 9, 20, 0.52);
+}
+
+.btn-hero-secondary {
+  background: rgba(255, 255, 255, 0.1);
+  color: #F5F5F7 !important;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+}
+
+.btn-hero-secondary:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.34);
+  transform: translateY(-1px);
+}
+
+.hero-note {
+  margin-top: 12px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+/* Section headers */
+.section-head {
+  margin: 1.9rem 0 0.9rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.section-eyebrow {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent-hover);
+}
+
+.section-title {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-size: clamp(1.32rem, 2.2vw, 1.7rem);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  margin: 0;
+  line-height: 1.2;
+}
+
+.section-sub {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+/* Movie card grid */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 20px;
+  margin: 0.8rem 0 1.6rem;
+  animation: fadeUp 0.35s ease both;
+}
+
+.card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft);
+  transition: transform 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+}
+
+.card:hover {
+  transform: translateY(-5px);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-hover);
+}
+
+.poster-wrap {
+  position: relative;
+  overflow: hidden;
+  background: #12151E;
+}
+
+.poster {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+
+.card:hover .poster {
+  transform: scale(1.06);
+}
+
+.ph {
+  aspect-ratio: 2 / 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-weight: 700;
+  font-size: 0.94rem;
+  color: #D4D4DC;
+  background: radial-gradient(circle at 30% 20%, rgba(229, 9, 20, 0.2), transparent 55%),
+              linear-gradient(160deg, #1E2230, #0F1118);
+}
+
+.badge, .lang {
+  position: absolute;
+  top: 9px;
+  background: rgba(8, 9, 13, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text);
+  z-index: 2;
+}
+
+.badge { left: 9px; color: #FDE68A; }
+.lang { right: 9px; letter-spacing: 0.05em; color: #E4E4EA; }
+
+.over {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(8, 9, 13, 0.86) 0%, rgba(8, 9, 13, 0.96) 100%);
+  padding: 44px 13px 13px;
+  font-size: 0.77rem;
+  line-height: 1.42;
+  color: #E4E4EA;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+  overflow: hidden;
+  z-index: 1;
+}
+
 .card:hover .over { opacity: 1; }
-.meta { padding: 10px 11px 13px; display: flex; flex-direction: column; flex: 1; }
-.t { font-weight: 600; font-size: .92rem; line-height: 1.25; display: -webkit-box;
-  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.sub { opacity: .65; font-size: .8rem; margin-top: 3px; }
-.chips { margin-top: 7px; display: flex; gap: 5px; flex-wrap: wrap; }
-.chips span { background: rgba(229,9,20,.18); color: #ff8a90; padding: 1px 8px;
-  border-radius: 999px; font-size: .7rem; }
-.trailer-wrap { margin-top: auto; padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
-.trailer { display: flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 6px 10px; border-radius: 8px;
-  background: rgba(229,9,20,.16); border: 1px solid rgba(229,9,20,.45);
-  color: #ff9ea3 !important; text-decoration: none !important;
-  font-size: .78rem; font-weight: 600; transition: background .15s ease, color .15s ease, border-color .15s ease; }
-.trailer:hover { background: #e50914; color: #fff !important; border-color: #e50914; }
-.trailer-alts { display: flex; gap: 5px; flex-wrap: wrap; }
-.trailer-alt { flex: 1 1 auto; text-align: center; padding: 3px 6px; border-radius: 6px;
-  background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.14);
-  color: #d6daee !important; text-decoration: none !important;
-  font-size: .7rem; font-weight: 500; transition: background .15s ease, color .15s ease, border-color .15s ease; }
-.trailer-alt:hover { background: rgba(229,9,20,.25); color: #fff !important; border-color: rgba(229,9,20,.45); }
-.trailer-note { font-size: .66rem; line-height: 1.25; color: #9ea6c4; text-align: center; }
-.trailer-search { display: flex; align-items: center; justify-content: center; text-align: center;
-  padding: 5px 8px; border-radius: 7px;
-  background: rgba(99,125,255,.14); border: 1px solid rgba(130,154,255,.4);
-  color: #c8d3ff !important; text-decoration: none !important;
-  font-size: .72rem; font-weight: 600; line-height: 1.2;
-  transition: background .15s ease, color .15s ease, border-color .15s ease; }
-.trailer-search:hover { background: rgba(99,125,255,.32); color: #fff !important; border-color: rgba(154,175,255,.75); }
-h2, h3 { letter-spacing: -.01em; }
-.stTabs [data-baseweb="tab"] { font-size: 1rem; padding: 10px 18px; }
-.footer { opacity: .55; font-size: .78rem; text-align: center; margin: 2rem 0 .5rem; }
+
+.meta {
+  padding: 12px 12px 13px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.t {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-weight: 700;
+  font-size: 0.92rem;
+  line-height: 1.28;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.35em;
+}
+
+.sub {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  margin-top: 3px;
+  font-weight: 500;
+}
+
+.chips {
+  margin-top: 8px;
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.chips span {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #D4D4DC;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
+.trailer-wrap {
+  margin-top: auto;
+  padding-top: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trailer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: #FFFFFF !important;
+  text-decoration: none !important;
+  font-size: 0.76rem;
+  font-weight: 600;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+}
+
+.trailer:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  transform: translateY(-1px);
+}
+
+.trailer-alts {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.trailer-alt {
+  flex: 1 1 auto;
+  text-align: center;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-strong);
+  color: #E4E4EA !important;
+  text-decoration: none !important;
+  font-size: 0.68rem;
+  font-weight: 500;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.trailer-alt:hover {
+  background: rgba(229, 9, 20, 0.2);
+  color: #FFFFFF !important;
+  border-color: rgba(229, 9, 20, 0.5);
+}
+
+.trailer-note {
+  font-size: 0.65rem;
+  line-height: 1.28;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.trailer-search {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-strong);
+  color: #E4E4EA !important;
+  text-decoration: none !important;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.22;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.trailer-search:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #FFFFFF !important;
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+/* Movie Details spotlight panel */
+.detail-panel {
+  position: relative;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background-color: var(--bg-secondary);
+  background-size: cover;
+  background-position: center;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.55);
+  margin: 0.8rem 0 1.4rem;
+  animation: fadeUp 0.3s ease both;
+}
+
+.detail-scrim {
+  position: relative;
+  display: flex;
+  gap: 24px;
+  padding: 24px;
+  background: linear-gradient(90deg, rgba(11, 13, 20, 0.96) 0%, rgba(11, 13, 20, 0.92) 55%, rgba(11, 13, 20, 0.78) 100%);
+  align-items: flex-start;
+}
+
+.detail-poster {
+  width: 170px;
+  min-width: 170px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+}
+
+.detail-poster img { width: 100%; display: block; aspect-ratio: 2 / 3; object-fit: cover; }
+
+.detail-content { flex: 1; min-width: 0; }
+
+.detail-title {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-size: clamp(1.35rem, 2.5vw, 2rem);
+  font-weight: 700;
+  color: var(--text);
+  margin: 0 0 8px;
+}
+
+.detail-overview {
+  font-size: 0.93rem;
+  line-height: 1.58;
+  color: #D4D4DC;
+  margin: 12px 0 16px;
+}
+
+.detail-trailers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Empty state & panels */
+.empty-state {
+  border-radius: var(--radius);
+  border: 1px dashed var(--border-strong);
+  background: rgba(17, 19, 26, 0.65);
+  padding: 26px 22px;
+  text-align: center;
+  margin: 0.6rem 0 1.2rem;
+}
+
+.empty-title {
+  font-family: 'DM Sans', 'Inter', sans-serif;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 5px;
+}
+
+.empty-body {
+  font-size: 0.86rem;
+  color: var(--text-muted);
+  max-width: 520px;
+  margin: 0 auto;
+  line-height: 1.5;
+}
+
+.panel-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin-bottom: 12px;
+}
+
+/* Streamlit controls polish */
+.stTextInput input {
+  background: var(--bg-secondary) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 10px !important;
+  color: var(--text) !important;
+  padding: 0.62rem 0.9rem !important;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.stTextInput input:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px rgba(229, 9, 20, 0.2) !important;
+}
+
+div[data-baseweb="select"] > div {
+  background: var(--bg-secondary) !important;
+  border-color: var(--border-strong) !important;
+  border-radius: 10px !important;
+}
+
+.stButton > button {
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-weight: 600;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+}
+
+.stButton > button:hover {
+  border-color: rgba(255, 255, 255, 0.3);
+  background: #252A38;
+  transform: translateY(-1px);
+}
+
+.stButton > button[kind="primary"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+  box-shadow: 0 8px 20px rgba(229, 9, 20, 0.35);
+}
+
+.stButton > button[kind="primary"]:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+/* Tabs */
+.stTabs [data-baseweb="tab-list"] {
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.stTabs [data-baseweb="tab"] {
+  border-radius: 9px;
+  padding: 8px 16px;
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  background: transparent;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.stTabs [data-baseweb="tab"]:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.stTabs [aria-selected="true"] {
+  color: var(--text) !important;
+  background: rgba(229, 9, 20, 0.16) !important;
+}
+
+/* Footer */
+.footer {
+  margin-top: 3rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* Responsive adjustments */
+@media (max-width: 900px) {
+  [data-testid="stAppViewContainer"] .main .block-container {
+    padding: 1.1rem 1.1rem 2.2rem;
+  }
+  .hero-banner { min-height: 350px; }
+  .hero-body { padding: 1.8rem 1.6rem; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+  .detail-scrim { flex-direction: column; }
+  .detail-poster { width: 140px; min-width: 140px; }
+}
+
+@media (max-width: 600px) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .hero-banner { min-height: 310px; border-radius: 16px; }
+  .hero-body { padding: 1.35rem 1.2rem; }
+  .btn-hero-primary, .btn-hero-secondary { padding: 9px 15px; font-size: 0.84rem; }
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
+BRAND_SVG = (
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" '
+    'stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+    '<rect x="2" y="4" width="20" height="16" rx="3"></rect>'
+    '<path d="M10 9l5 3-5 3V9z" fill="white" stroke="none"></path></svg>'
+)
+
+PLAY_SVG = (
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">'
+    '<path d="M8 5v14l11-7z"></path></svg>'
+)
+
+
+# ---------------------------------------------------------------------------
+# UI components
+# ---------------------------------------------------------------------------
+def _safe_image_url(url):
+    """Return a validated http(s) image URL safe for HTML/CSS attributes, or None."""
+    if not isinstance(url, str):
+        return None
+    clean = url.strip()
+    if not clean or any(ch.isspace() or ch in "\"'()<>\\" or ord(ch) < 32 for ch in clean):
+        return None
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return clean
+
 
 def card_html(movie):
-    """One poster card. Everything coming from outside is escaped."""
-    title = html.escape(movie["title"])
-    if movie.get("poster"):
-        image = f'<img class="poster" loading="lazy" src="{html.escape(movie["poster"])}" alt="{title}">'
+    """One poster card. Self-contained and escapes all external strings."""
+    title = html.escape(str(movie.get("title") or "Untitled"))
+    poster_url = _safe_image_url(movie.get("poster"))
+    if poster_url:
+        image = f'<img class="poster" loading="lazy" src="{html.escape(poster_url, quote=True)}" alt="{title}">'
     else:
         image = f'<div class="ph">{title}</div>'
     rating = movie.get("rating") or 0
-    badge = f'<div class="badge">⭐ {rating:.1f}</div>' if rating else ""
+    badge = f'<div class="badge">★ {rating:.1f}</div>' if rating else ""
     language = movie.get("language") or ""
     lang_tag = f'<div class="lang">{html.escape(language.upper())}</div>' if language else ""
     overview = html.escape((movie.get("overview") or "No description available.")[:230])
     chips = "".join(f"<span>{html.escape(g)}</span>" for g in (movie.get("genres") or [])[:2])
     year = html.escape(str(movie.get("year") or ""))
-    raw_candidates = movie.get("trailer_candidates")
-    normalized_candidates = []
-    if isinstance(raw_candidates, (list, tuple)):
-        for item in raw_candidates:
-            if isinstance(item, dict):
-                normalized_candidates.append(
-                    {"url": item.get("url"), "official": item.get("official") is True}
-                )
-    legacy_raw = movie.get("trailer_urls")
-    legacy_urls = list(legacy_raw) if isinstance(legacy_raw, (list, tuple)) else []
-    if not legacy_urls and movie.get("trailer_url"):
-        legacy_urls = [movie.get("trailer_url")]
-    normalized_candidates.extend({"url": url, "official": False} for url in legacy_urls)
-
-    valid_candidates = []
-    by_url = {}
-    for item in normalized_candidates:
-        url = item.get("url")
-        if not isinstance(url, str) or not url.startswith(YOUTUBE_WATCH_URL):
-            continue
-        is_official = item.get("official") is True
-        if url in by_url:
-            if is_official and not by_url[url]["official"]:
-                by_url[url]["official"] = True
-            continue
-        entry = {"url": url, "official": is_official}
-        by_url[url] = entry
-        valid_candidates.append(entry)
+    valid_candidates = _extract_valid_candidates(movie)
 
     trailer_parts = []
     if valid_candidates:
@@ -184,7 +952,7 @@ def card_html(movie):
         )
 
     search_url = youtube_trailer_search_url(movie.get("title"), movie.get("year"))
-    if isinstance(search_url, str) and search_url.startswith(YOUTUBE_SEARCH_URL):
+    if is_valid_youtube_search_url(search_url):
         safe_search = html.escape(search_url, quote=True)
         trailer_parts.append(
             f'<a class="trailer-search" href="{safe_search}" '
@@ -198,6 +966,220 @@ def card_html(movie):
         f'<div class="meta"><div class="t">{title}</div><div class="sub">{year}</div>'
         f'<div class="chips">{chips}</div>{trailer}</div></div>'
     )
+
+
+def section_header(eyebrow, title, subtitle=None):
+    sub_html = f'<p class="section-sub">{html.escape(subtitle)}</p>' if subtitle else ""
+    st.markdown(
+        f'<div class="section-head"><span class="section-eyebrow">{html.escape(eyebrow)}</span>'
+        f'<h2 class="section-title">{html.escape(title)}</h2>{sub_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_empty_state(title, body):
+    st.markdown(
+        f'<div class="empty-state"><div class="empty-title">{html.escape(title)}</div>'
+        f'<div class="empty-body">{html.escape(body)}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _extract_valid_candidates(movie):
+    """Return deduplicated valid YouTube trailer candidate dicts for hero/details views."""
+    raw_candidates = movie.get("trailer_candidates")
+    items = []
+    if isinstance(raw_candidates, (list, tuple)):
+        for item in raw_candidates:
+            if isinstance(item, dict):
+                items.append({"url": item.get("url"), "official": item.get("official") is True})
+    legacy_raw = movie.get("trailer_urls")
+    legacy_urls = list(legacy_raw) if isinstance(legacy_raw, (list, tuple)) else []
+    if not legacy_urls and movie.get("trailer_url"):
+        legacy_urls = [movie.get("trailer_url")]
+    items.extend({"url": url, "official": False} for url in legacy_urls)
+
+    valid, by_url = [], {}
+    for item in items:
+        url = item.get("url")
+        if not is_valid_youtube_watch_url(url):
+            continue
+        is_official = item.get("official") is True
+        if url in by_url:
+            if is_official and not by_url[url]["official"]:
+                by_url[url]["official"] = True
+            continue
+        entry = {"url": url, "official": is_official}
+        by_url[url] = entry
+        valid.append(entry)
+    return valid
+
+
+def render_hero(movie=None):
+    """Render a cinematic backdrop hero banner from real TMDB data (or branded fallback)."""
+    if not movie:
+        st.markdown(
+            '<div class="hero-banner hero-fallback-bg"><div class="hero-scrim"></div>'
+            '<div class="hero-body">'
+            '<div class="hero-eyebrow"><span class="hero-eyebrow-dot"></span>CineVault Discovery</div>'
+            '<h1 class="hero-title">Discover Your Next Favorite Film</h1>'
+            '<p class="hero-overview">Explore worldwide releases, get personalized matrix-factorization '
+            'recommendations, and jump straight into trailers. Connect a free TMDB API key to unlock '
+            'live backdrops, worldwide search, and latest releases.</p>'
+            '<div class="hero-actions">'
+            '<span class="meta-pill">Worldwide Catalog</span>'
+            '<span class="meta-pill">MovieLens ML</span>'
+            '<span class="meta-pill">Trailer Fallbacks</span>'
+            '</div></div></div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    bg_url = _safe_image_url(movie.get("backdrop")) or _safe_image_url(movie.get("poster"))
+    bg_class = "hero-banner" if bg_url else "hero-banner hero-fallback-bg"
+    bg_style = f' style="background-image:url(\'{html.escape(bg_url, quote=True)}\');"' if bg_url else ""
+
+    title = html.escape(movie.get("title") or "Featured Movie")
+    overview = html.escape((movie.get("overview") or "Explore full details and trailer options below.")[:280])
+    rating = movie.get("rating") or 0
+    year = html.escape(str(movie.get("year") or ""))
+    lang = html.escape((movie.get("language") or "").upper())
+
+    pills = []
+    if rating:
+        pills.append(f'<span class="meta-pill meta-rating">★ {rating:.1f} / 10</span>')
+    if year:
+        pills.append(f'<span class="meta-pill">{year}</span>')
+    if lang:
+        pills.append(f'<span class="meta-pill">{lang}</span>')
+    for g in (movie.get("genres") or [])[:3]:
+        pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
+
+    candidates = _extract_valid_candidates(movie)
+    actions = []
+    note = ""
+    if candidates:
+        primary = candidates[0]
+        label = "Official Trailer" if primary["official"] else "Watch Trailer"
+        actions.append(
+            f'<a class="btn-hero-primary" href="{html.escape(primary["url"], quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">{PLAY_SVG} {label}</a>'
+        )
+        note = '<div class="hero-note">Some YouTube trailers may be region-restricted.</div>'
+    search_url = youtube_trailer_search_url(movie.get("title"), movie.get("year"))
+    if is_valid_youtube_search_url(search_url):
+        btn_cls = "btn-hero-secondary" if candidates else "btn-hero-primary"
+        actions.append(
+            f'<a class="{btn_cls}" href="{html.escape(search_url, quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">Find another trailer on YouTube</a>'
+        )
+
+    st.markdown(
+        f'<div class="{bg_class}"{bg_style}><div class="hero-scrim"></div>'
+        f'<div class="hero-body">'
+        f'<div class="hero-eyebrow"><span class="hero-eyebrow-dot"></span>Featured Release</div>'
+        f'<h1 class="hero-title">{title}</h1>'
+        f'<div class="hero-meta">{"".join(pills)}</div>'
+        f'<p class="hero-overview">{overview}</p>'
+        f'<div class="hero-actions">{"".join(actions)}</div>{note}'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_movie_details(movie):
+    """Render an elevated cinematic details panel with full metadata and trailer options."""
+    bg_url = _safe_image_url(movie.get("backdrop")) or _safe_image_url(movie.get("poster"))
+    bg_style = f' style="background-image:url(\'{html.escape(bg_url, quote=True)}\');"' if bg_url else ""
+    title = html.escape(movie.get("title") or "Untitled")
+    poster_url = _safe_image_url(movie.get("poster"))
+    if poster_url:
+        poster_html = (
+            f'<div class="detail-poster"><img src="{html.escape(poster_url, quote=True)}" '
+            f'alt="{title}"></div>'
+        )
+    else:
+        poster_html = f'<div class="detail-poster"><div class="ph">{title}</div></div>'
+
+    pills = []
+    rating = movie.get("rating") or 0
+    if rating:
+        votes = movie.get("votes")
+        vote_txt = f" ({int(votes):,} votes)" if votes else ""
+        pills.append(f'<span class="meta-pill meta-rating">★ {rating:.1f} / 10{vote_txt}</span>')
+    release = movie.get("release_date") or movie.get("year")
+    if release:
+        pills.append(f'<span class="meta-pill">{html.escape(str(release))}</span>')
+    lang = movie.get("language") or ""
+    if lang:
+        pills.append(f'<span class="meta-pill">{html.escape(lang.upper())}</span>')
+    for g in (movie.get("genres") or [])[:4]:
+        pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
+
+    overview = html.escape(movie.get("overview") or "No overview available for this movie.")
+
+    candidates = _extract_valid_candidates(movie)
+    t_parts = []
+    if candidates:
+        primary = candidates[0]
+        p_label = "Official Trailer" if primary["official"] else "Watch Trailer"
+        t_parts.append(
+            f'<a class="btn-hero-primary" href="{html.escape(primary["url"], quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">{PLAY_SVG} {p_label}</a>'
+        )
+        official_num = 2 if primary["official"] else 1
+        alt_num = 1
+        for item in candidates[1:4]:
+            if item["official"]:
+                label = f"Official {official_num}"
+                official_num += 1
+            else:
+                label = f"Alt {alt_num}"
+                alt_num += 1
+            t_parts.append(
+                f'<a class="btn-hero-secondary" href="{html.escape(item["url"], quote=True)}" '
+                f'target="_blank" rel="noopener noreferrer">{label}</a>'
+            )
+
+    search_url = youtube_trailer_search_url(movie.get("title"), movie.get("year"))
+    if is_valid_youtube_search_url(search_url):
+        t_parts.append(
+            f'<a class="btn-hero-secondary" href="{html.escape(search_url, quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">Find another trailer on YouTube</a>'
+        )
+
+    note = (
+        '<div class="hero-note">Some YouTube trailers may be region-restricted.</div>'
+        if candidates
+        else ""
+    )
+
+    st.markdown(
+        f'<div class="detail-panel"{bg_style}><div class="detail-scrim">'
+        f'{poster_html}'
+        f'<div class="detail-content">'
+        f'<h3 class="detail-title">{title}</h3>'
+        f'<div class="hero-meta">{"".join(pills)}</div>'
+        f'<p class="detail-overview">{overview}</p>'
+        f'<div class="detail-trailers">{"".join(t_parts)}</div>{note}'
+        f'</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_collection_explorer(movies, key):
+    """Compact selector to inspect full details and trailer options for any movie in a collection."""
+    if not movies:
+        return
+    labels = [f"{m.get('title', 'Untitled')} ({m.get('year') or 'N/A'})" for m in movies]
+    choice = st.selectbox(
+        "Inspect movie details",
+        ["Select a movie to explore..."] + labels,
+        key=key,
+    )
+    if choice != "Select a movie to explore...":
+        selected = movies[labels.index(choice)]
+        render_movie_details(selected)
 
 
 def with_trailers(movies):
@@ -241,10 +1223,11 @@ def with_trailers(movies):
 def show_cards(movies):
     cards = with_trailers(movies)
     st.markdown(f'<div class="grid">{"".join(card_html(m) for m in cards)}</div>', unsafe_allow_html=True)
+    return cards
 
 
 # ---------------------------------------------------------------------------
-# Data and models
+# Data and models (unchanged backend integrations & caching)
 # ---------------------------------------------------------------------------
 def get_tmdb_key():
     try:
@@ -282,12 +1265,17 @@ def tmdb_trailers(key, movie_ids):
     return TMDBClient(key).trailer_candidates_many(movie_ids)
 
 
-@st.cache_data(show_spinner="Loading MovieLens data...")
+@st.cache_data(ttl=86400, show_spinner=False)
+def tmdb_details(key, movie_ids):
+    return TMDBClient(key).details_many(movie_ids)
+
+
+@st.cache_data(show_spinner="Loading MovieLens dataset...")
 def get_movielens():
     return load_data(), load_links(DEFAULT_DATA_DIR)
 
 
-@st.cache_resource(show_spinner="Training the model...")
+@st.cache_resource(show_spinner="Training recommendation models...")
 def get_models(_ratings, _movies):
     return MFRecommender(n_factors=30).fit(_ratings), ContentRecommender(_movies)
 
@@ -299,8 +1287,10 @@ def get_ml_info(_ratings, _movies):
     info = {}
     for row in _movies.itertuples():
         info[int(row.movieId)] = {
-            "title": row.title, "year": "" if pd.isna(row.year) else int(row.year),
-            "genres": row.genres, "rating": float(means.get(row.movieId, 0)),
+            "title": row.title,
+            "year": "" if pd.isna(row.year) else int(row.year),
+            "genres": row.genres,
+            "rating": float(means.get(row.movieId, 0)),
         }
     return info
 
@@ -310,15 +1300,17 @@ def genre_names(movie, id_to_name):
 
 
 def movielens_cards(movie_ids, ml_info, links):
-    """Cards for MovieLens movies, with posters from TMDB when a key is available."""
+    """Cards for MovieLens movies, enriched with TMDB artwork and details when a key is set."""
     posters = {}
     if TMDB_KEY:
         tmdb_ids = {mid: links[mid] for mid in movie_ids if mid in links}
-        try:
-            fetched = TMDBClient(TMDB_KEY).details_many(list(set(tmdb_ids.values())))
-        except TMDBError:
-            fetched = {}
-        posters = {mid: fetched[t] for mid, t in tmdb_ids.items() if t in fetched}
+        unique_tmdb_ids = tuple(sorted(set(tmdb_ids.values())))
+        if unique_tmdb_ids:
+            try:
+                fetched = tmdb_details(TMDB_KEY, unique_tmdb_ids)
+            except TMDBError:
+                fetched = {}
+            posters = {mid: fetched[t] for mid, t in tmdb_ids.items() if t in fetched}
     cards = []
     for mid in movie_ids:
         card = dict(ml_info[mid])
@@ -326,35 +1318,68 @@ def movielens_cards(movie_ids, ml_info, links):
             card["tmdb_id"] = links[mid]
         extra = posters.get(mid)
         if extra:
-            card.update(poster=extra["poster"], overview=extra["overview"], language=extra["language"])
+            card.update(
+                poster=extra["poster"],
+                backdrop=extra.get("backdrop"),
+                overview=extra["overview"],
+                language=extra["language"],
+                release_date=extra.get("release_date"),
+                votes=extra.get("votes"),
+            )
         cards.append(card)
     return cards
 
 
 def thumb(movie_poster):
     if movie_poster:
-        st.image(movie_poster, width=48)
+        st.image(movie_poster, width=52)
 
-
-# ---------------------------------------------------------------------------
-# Header
-# ---------------------------------------------------------------------------
-st.markdown(
-    '<div class="hero"><h1>🎬 Movie Recommender</h1>'
-    "<p>Discover movies from all over the world. Rate a few you know and get picks made for you.</p>"
-    '<div class="pills"><span>🌍 Every country</span><span>🆕 New releases</span>'
-    "<span>🤖 Machine learning</span></div></div>",
-    unsafe_allow_html=True,
-)
-
-tab_world, tab_latest, tab_ml = st.tabs(["🌍 Worldwide picks", "🆕 Latest releases", "📊 MovieLens model"])
 
 NO_KEY_HELP = (
-    "This tab needs a free TMDB API key.\n\n"
-    "1. Create an account at themoviedb.org and request a key under Settings → API.\n"
-    "2. In the terminal run: `export TMDB_API_KEY=\"your_key\"`, then restart the app.\n"
-    "3. Never put the key in your code or commit it to GitHub."
+    "This section requires a free TMDB API key.\n\n"
+    "1. Create an account at themoviedb.org and request a key under Settings -> API.\n"
+    "2. Set `TMDB_API_KEY` as an environment variable or in `.streamlit/secrets.toml`.\n"
+    "3. Never hardcode your API key or commit it to GitHub."
 )
+
+if "tmdb_ratings" not in st.session_state:
+    st.session_state.tmdb_ratings = {}
+if "my_ratings" not in st.session_state:
+    st.session_state.my_ratings = {}
+
+# ---------------------------------------------------------------------------
+# Sidebar navigation & status
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown(
+        f'<div class="brand"><div class="brand-mark">{BRAND_SVG}</div>'
+        '<div><div class="brand-name">CineVault</div>'
+        '<div class="brand-tag">Movie Recommender</div></div></div>'
+        '<div class="nav-label">Navigation</div>',
+        unsafe_allow_html=True,
+    )
+    active_page = st.radio(
+        "Navigation",
+        NAV_ITEMS,
+        label_visibility="collapsed",
+        key="nav_page",
+    )
+
+    api_dot = "dot-ok" if TMDB_KEY else "dot-warn"
+    api_label = "Connected" if TMDB_KEY else "No API Key"
+    st.markdown(
+        f'<div class="side-stats">'
+        f'<div class="side-stat-row"><span>TMDB API</span>'
+        f'<span class="side-stat-val"><span class="status-dot {api_dot}"></span>{api_label}</span></div>'
+        f'<div class="side-stat-row"><span>TMDB Rated</span>'
+        f'<span class="side-stat-val">{len(st.session_state.tmdb_ratings)}</span></div>'
+        f'<div class="side-stat-row"><span>MovieLens Rated</span>'
+        f'<span class="side-stat-val">{len(st.session_state.my_ratings)}</span></div>'
+        f'</div>'
+        '<div class="side-foot">Powered by MovieLens (GroupLens) and TMDB. '
+        'This product uses the TMDB API but is not endorsed or certified by TMDB.</div>',
+        unsafe_allow_html=True,
+    )
 
 genre_map, id_to_genre = {}, {}
 if TMDB_KEY:
@@ -366,182 +1391,367 @@ if TMDB_KEY:
 
 
 def with_genres(movies):
+    enriched = []
     for m in movies:
-        m["genres"] = genre_names(m, id_to_genre)
-    return movies
+        copy = dict(m)
+        copy["genres"] = genre_names(copy, id_to_genre)
+        enriched.append(copy)
+    return enriched
 
 
 # ---------------------------------------------------------------------------
-# Tab 1: worldwide picks
+# Page 1: Discover (Hero + Curated Collections)
 # ---------------------------------------------------------------------------
-with tab_world:
-    if not TMDB_KEY:
-        st.info(NO_KEY_HELP)
+if active_page == "Discover":
+    trending = []
+    if TMDB_KEY:
+        try:
+            trending = with_genres(tmdb_new(TMDB_KEY, None, None, 120))
+        except TMDBError as exc:
+            st.error(str(exc))
+
+    hero_movie = None
+    if trending:
+        hero_candidates = [m for m in trending if m.get("backdrop")] or trending
+        hero_movie = with_trailers([hero_candidates[0]])[0]
+
+    render_hero(hero_movie)
+
+    if hero_movie:
+        if "show_hero_details" not in st.session_state:
+            st.session_state.show_hero_details = False
+        col_btn, _ = st.columns([1.4, 5])
+        toggle_label = "Hide Details" if st.session_state.show_hero_details else "Explore Movie"
+        if col_btn.button(toggle_label, key="hero_explore"):
+            st.session_state.show_hero_details = not st.session_state.show_hero_details
+            st.rerun()
+        if st.session_state.show_hero_details:
+            render_movie_details(hero_movie)
+
+    if TMDB_KEY:
+        section_header(
+            "Now Trending",
+            "Latest Releases",
+            "Recent popular movies worldwide, updated directly from TMDB.",
+        )
+        if trending:
+            trending_cards = show_cards(trending[:10])
+            render_collection_explorer(trending_cards, key="explore_discover_latest")
+        else:
+            render_empty_state(
+                "No trending releases found",
+                "TMDB returned no recent movies right now. Try again shortly or open Latest Releases to adjust filters.",
+            )
     else:
-        if "tmdb_ratings" not in st.session_state:
-            st.session_state.tmdb_ratings = {}
+        render_empty_state("Connect TMDB for Live Releases", NO_KEY_HELP)
 
-        left, right = st.columns(2, gap="large")
+    section_header(
+        "Critically Acclaimed",
+        "Popular Classics",
+        "Top Bayesian-weighted picks from the MovieLens community dataset.",
+    )
+    (ratings, movies), links = get_movielens()
+    ml_info = get_ml_info(ratings, movies)
+    top = popular_movies(ratings, movies, n=10, min_ratings=50)
+    classic_cards = show_cards(movielens_cards([int(m) for m in top["movieId"]], ml_info, links))
+    render_collection_explorer(classic_cards, key="explore_discover_classics")
+
+
+# ---------------------------------------------------------------------------
+# Page 2: Worldwide Picks
+# ---------------------------------------------------------------------------
+elif active_page == "Worldwide Picks":
+    section_header(
+        "Personalized Discovery",
+        "Worldwide Recommendations",
+        "Search and rate films from any country to generate tailored TMDB recommendations.",
+    )
+    if not TMDB_KEY:
+        render_empty_state("TMDB API Key Required", NO_KEY_HELP)
+    else:
+        left, right = st.columns([1.08, 1], gap="large")
         with left:
-            st.subheader("1. Find and rate movies you have seen")
-            query = st.text_input("Search any movie, from any country", placeholder="e.g. RRR, Parasite, Amélie")
+            st.markdown("#### 1. Search and Rate Movies")
+            query = st.text_input(
+                "Search any movie worldwide",
+                placeholder="Search e.g. RRR, Parasite, Amelie, Interstellar...",
+                key="world_query",
+            )
             if query:
                 try:
                     found = tmdb_search(TMDB_KEY, query)[:6]
                 except TMDBError as exc:
                     st.error(str(exc))
-                    found = None  # an error is not the same as "no results"
+                    found = None
                 if found is not None and not found:
-                    st.info("No movie found.")
-                for movie in found or []:
-                    c0, c1, c2 = st.columns([1, 3, 3], vertical_alignment="center")
-                    with c0:
-                        thumb(movie["poster_small"])
-                    c1.markdown(f"**{movie['title']}**  \n{movie['year'] or '?'} · {movie['language'].upper()}")
-                    rating = c2.select_slider(
-                        "Rating", options=RATING_OPTIONS, value=4,
-                        key=f"tr{movie['id']}", label_visibility="collapsed",
+                    render_empty_state(
+                        "No movies found",
+                        f"No TMDB match for '{query}'. Try another title or spelling.",
                     )
-                    if c2.button("Add", key=f"ta{movie['id']}"):
-                        st.session_state.tmdb_ratings[movie["id"]] = {
-                            "title": movie["title"], "rating": rating, "poster": movie["poster_small"],
-                        }
-                        st.rerun()
+                for movie in found or []:
+                    with st.container(border=True):
+                        c0, c1, c2 = st.columns([0.9, 2.8, 2.4], vertical_alignment="center")
+                        with c0:
+                            thumb(movie["poster_small"])
+                        safe_title = html.escape(movie["title"])
+                        safe_year = html.escape(str(movie["year"] or "Year N/A"))
+                        safe_lang = html.escape(movie["language"].upper() or "N/A")
+                        c1.markdown(
+                            f"**{safe_title}**  \n"
+                            f"<span style='color:#A1A1AA;font-size:0.82rem'>"
+                            f"{safe_year} · {safe_lang}"
+                            f"</span>",
+                            unsafe_allow_html=True,
+                        )
+                        rating = c2.select_slider(
+                            "Rating",
+                            options=RATING_OPTIONS,
+                            value=4,
+                            key=f"tr{movie['id']}",
+                            label_visibility="collapsed",
+                        )
+                        if c2.button("Add Rating", key=f"ta{movie['id']}", use_container_width=True):
+                            st.session_state.tmdb_ratings[movie["id"]] = {
+                                "title": movie["title"],
+                                "rating": rating,
+                                "poster": movie["poster_small"],
+                            }
+                            st.rerun()
 
         with right:
-            st.subheader("2. Your ratings")
+            st.markdown("#### 2. Your Taste Profile")
             if st.session_state.tmdb_ratings:
                 for mid, item in list(st.session_state.tmdb_ratings.items()):
-                    c0, c1, c2 = st.columns([1, 5, 1], vertical_alignment="center")
-                    with c0:
-                        thumb(item["poster"])
-                    c1.markdown(f"**{item['title']}** — ⭐ {item['rating']}")
-                    if c2.button("✕", key=f"td{mid}"):
-                        del st.session_state.tmdb_ratings[mid]
-                        st.rerun()
+                    with st.container(border=True):
+                        c0, c1, c2 = st.columns([0.8, 4.6, 0.9], vertical_alignment="center")
+                        with c0:
+                            thumb(item["poster"])
+                        safe_item_title = html.escape(item["title"])
+                        c1.markdown(
+                            f"**{safe_item_title}**  \n"
+                            f"<span style='color:#FDE68A;font-size:0.82rem'>Rated {item['rating']} / 5</span>",
+                            unsafe_allow_html=True,
+                        )
+                        if c2.button("Remove", key=f"td{mid}"):
+                            del st.session_state.tmdb_ratings[mid]
+                            st.rerun()
             else:
-                st.info("No ratings yet. Search on the left and add a few.")
-            lang_name = st.selectbox("Language of recommendations", list(LANGUAGES), key="rec_lang")
-            n = st.slider("How many recommendations?", 5, 20, 10, key="rec_n")
-            get_clicked = st.button("✨ Get recommendations", type="primary", key="get_world")
+                render_empty_state(
+                    "Your rating list is empty",
+                    "Search for movies you have watched on the left and rate at least two 3.5 or higher.",
+                )
+
+            f_lang, f_n = st.columns(2)
+            lang_name = f_lang.selectbox("Recommendation language", list(LANGUAGES), key="rec_lang")
+            n = f_n.slider("Number of picks", 5, 20, 10, key="rec_n")
+            get_clicked = st.button(
+                "Generate Recommendations",
+                type="primary",
+                key="get_world",
+                use_container_width=True,
+            )
 
         if get_clicked:
             liked = {m: v["rating"] for m, v in st.session_state.tmdb_ratings.items()}
             if sum(1 for r in liked.values() if r >= 3.5) < 2:
-                st.warning("Rate at least 2 movies 3.5 or higher so we know what you like.")
+                st.warning("Rate at least 2 movies 3.5 or higher so we know what you enjoy.")
             else:
                 try:
-                    with st.spinner("Finding movies..."):
+                    with st.spinner("Curating personalized recommendations..."):
                         recs = aggregate_recommendations(
-                            liked, lambda mid: tmdb_recs(TMDB_KEY, mid),
-                            n=n, language=LANGUAGES[lang_name],
+                            liked,
+                            lambda mid: tmdb_recs(TMDB_KEY, mid),
+                            n=n,
+                            language=LANGUAGES[lang_name],
                         )
                 except TMDBError as exc:
                     st.error(str(exc))
                     recs = []
                 if recs:
-                    st.subheader("3. Recommended for you")
-                    show_cards(with_genres([m for m, _ in recs]))
+                    section_header(
+                        "Tailored For You",
+                        "Recommended Movies",
+                        "Ranked from overlapping recommendations across movies you rated highly.",
+                    )
+                    rec_cards = show_cards(with_genres([m for m, _ in recs]))
+                    render_collection_explorer(rec_cards, key="explore_world_recs")
                 else:
-                    st.info("No matches. Try 'Any language' or add more liked movies.")
+                    render_empty_state(
+                        "No matching recommendations",
+                        "Try switching the language filter to 'Any language' or adding more highly rated movies.",
+                    )
+
 
 # ---------------------------------------------------------------------------
-# Tab 2: latest releases
+# Page 3: Latest Releases
 # ---------------------------------------------------------------------------
-with tab_latest:
+elif active_page == "Latest Releases":
+    section_header(
+        "Global Cinema",
+        "Latest Releases",
+        "Filter recent theatrical and streaming releases by original language, genre, and timeframe.",
+    )
     if not TMDB_KEY:
-        st.info(NO_KEY_HELP)
+        render_empty_state("TMDB API Key Required", NO_KEY_HELP)
     else:
-        f1, f2, f3 = st.columns(3)
-        lang_name = f1.selectbox("Language", list(LANGUAGES), key="new_lang")
-        genre_name = f2.selectbox("Genre", ["Any genre"] + list(genre_map), key="new_genre")
-        days = f3.slider("Released in the last (days)", 30, 365, 120, key="new_days")
+        with st.container(border=True):
+            f1, f2, f3 = st.columns(3)
+            lang_name = f1.selectbox("Language", list(LANGUAGES), key="new_lang")
+            genre_name = f2.selectbox("Genre", ["Any genre"] + list(genre_map), key="new_genre")
+            days = f3.slider("Released within the last (days)", 30, 365, 120, key="new_days")
         try:
-            latest = tmdb_new(TMDB_KEY, LANGUAGES[lang_name], genre_map.get(genre_name), days)
+            with st.spinner("Loading latest releases..."):
+                latest = tmdb_new(TMDB_KEY, LANGUAGES[lang_name], genre_map.get(genre_name), days)
         except TMDBError as exc:
             st.error(str(exc))
             latest = []
         if latest:
-            show_cards(with_genres([dict(m) for m in latest[:20]]))
+            latest_cards = show_cards(with_genres(latest[:20]))
+            render_collection_explorer(latest_cards, key="explore_latest")
         else:
-            st.info("No releases found for these filters. Try a longer period or another language.")
+            render_empty_state(
+                "No releases match your filters",
+                "Try expanding the release window or selecting a broader language or genre.",
+            )
+
 
 # ---------------------------------------------------------------------------
-# Tab 3: our own MovieLens model
+# Page 4: MovieLens Studio
 # ---------------------------------------------------------------------------
-with tab_ml:
-    st.caption(
-        "This tab uses our own matrix factorization model trained on MovieLens "
-        "(about 9,700 movies, up to 2018). Posters appear when a TMDB key is set."
+else:
+    section_header(
+        "Machine Learning Lab",
+        "MovieLens Studio",
+        "Explore collaborative filtering (ALS matrix factorization), TF-IDF genre similarity, and Bayesian popularity on ~9,700 movies.",
     )
     (ratings, movies), links = get_movielens()
     svd, content = get_models(ratings, movies)
     ml_info = get_ml_info(ratings, movies)
 
-    sub_rec, sub_sim, sub_pop = st.tabs(["Your recommendations", "Similar movies", "Popular movies"])
+    sub_rec, sub_sim, sub_pop = st.tabs(
+        ["Personal Recommendations", "Similar Movies", "Popular Movies"]
+    )
 
     with sub_rec:
-        if "my_ratings" not in st.session_state:
-            st.session_state.my_ratings = {}
-        left, right = st.columns(2, gap="large")
+        left, right = st.columns([1.08, 1], gap="large")
         with left:
-            st.subheader("1. Rate movies you have seen")
-            query = st.text_input("Search for a movie", placeholder="e.g. matrix", key="ml_query")
+            st.markdown("#### 1. Rate Movies You Have Seen")
+            query = st.text_input(
+                "Search the MovieLens catalog",
+                placeholder="e.g. matrix, inception, toy story...",
+                key="ml_query",
+            )
             if query:
-                matches = movies[movies["title"].str.contains(query, case=False, regex=False)].head(30)
+                matches = movies[movies["title"].str.contains(query, case=False, regex=False)].head(20)
                 if matches.empty:
-                    st.info("No movie found. Try another search.")
-                for _, row in matches.iterrows():
-                    c1, c2 = st.columns([3, 3], vertical_alignment="center")
-                    c1.markdown(f"**{row['title']}**  \n{', '.join(row['genres'])}")
-                    rating = c2.select_slider(
-                        "Rating", options=RATING_OPTIONS, value=4,
-                        key=f"r{row['movieId']}", label_visibility="collapsed",
+                    render_empty_state(
+                        "No matching MovieLens title",
+                        f"No match found for '{query}'. Try a shorter keyword.",
                     )
-                    if c2.button("Add", key=f"a{row['movieId']}"):
-                        st.session_state.my_ratings[int(row["movieId"])] = rating
-                        st.rerun()
+                for _, row in matches.iterrows():
+                    with st.container(border=True):
+                        c1, c2 = st.columns([2.9, 2.5], vertical_alignment="center")
+                        genres_str = html.escape(", ".join(row["genres"]) if row["genres"] else "Genre N/A")
+                        safe_row_title = html.escape(row["title"])
+                        c1.markdown(
+                            f"**{safe_row_title}**  \n"
+                            f"<span style='color:#A1A1AA;font-size:0.8rem'>{genres_str}</span>",
+                            unsafe_allow_html=True,
+                        )
+                        rating = c2.select_slider(
+                            "Rating",
+                            options=RATING_OPTIONS,
+                            value=4,
+                            key=f"r{row['movieId']}",
+                            label_visibility="collapsed",
+                        )
+                        if c2.button("Add Rating", key=f"a{row['movieId']}", use_container_width=True):
+                            st.session_state.my_ratings[int(row["movieId"])] = rating
+                            st.rerun()
+
         with right:
-            st.subheader("2. Your ratings")
+            st.markdown("#### 2. Your Ratings")
             if st.session_state.my_ratings:
                 for mid, r in list(st.session_state.my_ratings.items()):
-                    c1, c2 = st.columns([5, 1], vertical_alignment="center")
-                    c1.markdown(f"**{ml_info[mid]['title']}** — ⭐ {r}")
-                    if c2.button("✕", key=f"d{mid}"):
-                        del st.session_state.my_ratings[mid]
-                        st.rerun()
+                    with st.container(border=True):
+                        c1, c2 = st.columns([4.6, 1], vertical_alignment="center")
+                        safe_ml_title = html.escape(ml_info[mid]["title"])
+                        c1.markdown(
+                            f"**{safe_ml_title}**  \n"
+                            f"<span style='color:#FDE68A;font-size:0.82rem'>Rated {r} / 5</span>",
+                            unsafe_allow_html=True,
+                        )
+                        if c2.button("Remove", key=f"d{mid}"):
+                            del st.session_state.my_ratings[mid]
+                            st.rerun()
             else:
-                st.info("No ratings yet. Search on the left and add a few.")
-            n_ml = st.slider("How many recommendations?", 5, 20, 10, key="ml_n")
-            ml_clicked = st.button("✨ Get recommendations", type="primary", key="get_ml")
+                render_empty_state(
+                    "No MovieLens ratings yet",
+                    "Search on the left and add at least 3 movies for accurate personalized picks.",
+                )
+            n_ml = st.slider("Number of recommendations", 5, 20, 10, key="ml_n")
+            ml_clicked = st.button(
+                "Generate Personal Picks",
+                type="primary",
+                key="get_ml",
+                use_container_width=True,
+            )
 
         if ml_clicked:
             if len(st.session_state.my_ratings) < 3:
-                st.warning("Add at least 3 rated movies for better results.")
+                st.warning("Add at least 3 rated movies for better recommendations.")
             else:
                 recs = svd.recommend_for_ratings(st.session_state.my_ratings, n_ml)
-                st.subheader("3. Recommended for you")
-                with st.spinner("Loading posters..."):
-                    show_cards(movielens_cards([mid for mid, _ in recs], ml_info, links))
+                section_header(
+                    "Collaborative Filtering",
+                    "Personal Recommendations",
+                    "Predicted using biased ALS matrix factorization on your ratings.",
+                )
+                with st.spinner("Loading movie cards and artwork..."):
+                    personal_cards = show_cards(movielens_cards([mid for mid, _ in recs], ml_info, links))
+                    render_collection_explorer(personal_cards, key="explore_ml_personal")
 
     with sub_sim:
-        q = st.text_input("Type part of a movie title", key="sim_q", placeholder="e.g. toy story")
+        q = st.text_input(
+            "Find movies with similar genres",
+            key="sim_q",
+            placeholder="e.g. toy story, dark knight, pulp fiction...",
+        )
         if q:
             title = content.find_title(q)
             if title is None:
-                st.info("No movie found.")
+                render_empty_state(
+                    "No movie found",
+                    f"Could not match '{q}' in the MovieLens catalog. Try another title.",
+                )
             else:
-                st.write(f"Movies similar to **{title.title()}**:")
+                section_header(
+                    "Content Similarity",
+                    f"Similar to {title.title()}",
+                    "Ranked using TF-IDF genre vectors and cosine similarity.",
+                )
                 similar = content.similar_to(title, 10)
-                show_cards(movielens_cards([int(m) for m in similar["movieId"]], ml_info, links))
+                sim_cards = show_cards(movielens_cards([int(m) for m in similar["movieId"]], ml_info, links))
+                render_collection_explorer(sim_cards, key="explore_ml_sim")
+        else:
+            render_empty_state(
+                "Search a title to find matches",
+                "Enter any MovieLens movie above to discover genre-similar films.",
+            )
 
     with sub_pop:
-        min_votes = st.slider("Minimum number of ratings", 10, 200, 50)
+        min_votes = st.slider("Minimum number of ratings", 10, 200, 50, key="pop_min_votes")
         top = popular_movies(ratings, movies, n=20, min_ratings=min_votes)
-        show_cards(movielens_cards([int(m) for m in top["movieId"]], ml_info, links))
+        pop_cards = show_cards(movielens_cards([int(m) for m in top["movieId"]], ml_info, links))
+        render_collection_explorer(pop_cards, key="explore_ml_pop")
 
+# ---------------------------------------------------------------------------
+# Footer
+# ---------------------------------------------------------------------------
 st.markdown(
-    '<div class="footer">Movie data: MovieLens (GroupLens) and TMDB. '
-    "This product uses the TMDB API but is not endorsed or certified by TMDB.</div>",
+    '<div class="footer">'
+    'CineVault · Movie data provided by MovieLens (GroupLens) and The Movie Database (TMDB). '
+    'This product uses the TMDB API but is not endorsed or certified by TMDB.'
+    '</div>',
     unsafe_allow_html=True,
 )

@@ -20,6 +20,9 @@ from tmdb_client import (  # noqa: E402
     aggregate_recommendations,
     get_trailer_url,
     get_trailer_urls,
+    is_valid_youtube_search_url,
+    is_valid_youtube_watch_url,
+    normalize,
     youtube_trailer_search_url,
 )
 
@@ -307,6 +310,58 @@ class TestTMDBTrailers(unittest.TestCase):
         # 1 call for movie 10 (deduplicated) + 3 retry attempts for movie 20 (HTTP 500) + 1 for movie 30
         self.assertEqual(mock_get.call_count, 5)
 
+    def test_youtube_url_validation_uses_urlparse_and_hostname(self):
+        for valid_watch in (
+            "https://www.youtube.com/watch?v=YoHD9XEInc0",
+            "https://youtube.com/watch?v=abc123",
+            "https://m.youtube.com/watch?v=xyz_987-1",
+        ):
+            self.assertTrue(is_valid_youtube_watch_url(valid_watch), valid_watch)
+        for bad_watch in (
+            None,
+            "",
+            "http://www.youtube.com/watch?v=abc123",
+            "https://www.youtube.com.evil.com/watch?v=abc123",
+            "https://evil-youtube.com/watch?v=abc123",
+            "https://www.youtube.com/watch?v=",
+            "https://www.youtube.com/watch?foo=bar",
+            "https://www.youtube.com/embed/abc123",
+            "https://www.youtube.com/watch?v=bad key",
+            "javascript:alert(1)",
+        ):
+            self.assertFalse(is_valid_youtube_watch_url(bad_watch), bad_watch)
+
+        self.assertTrue(
+            is_valid_youtube_search_url("https://www.youtube.com/results?search_query=Inception+official+trailer")
+        )
+        for bad_search in (
+            None,
+            "http://www.youtube.com/results?search_query=abc",
+            "https://www.youtube.com.evil.com/results?search_query=abc",
+            "https://www.youtube.com/results?search_query=",
+            "https://www.youtube.com/watch?v=abc",
+        ):
+            self.assertFalse(is_valid_youtube_search_url(bad_search), bad_search)
+
+    def test_normalize_validates_poster_and_backdrop_paths(self):
+        valid = normalize(
+            {
+                "id": 1,
+                "title": "Sample",
+                "poster_path": "/poster.jpg",
+                "backdrop_path": "/backdrop.jpg",
+            }
+        )
+        self.assertEqual(valid["poster"], "https://image.tmdb.org/t/p/w342/poster.jpg")
+        self.assertEqual(valid["poster_small"], "https://image.tmdb.org/t/p/w92/poster.jpg")
+        self.assertEqual(valid["backdrop"], "https://image.tmdb.org/t/p/w1280/backdrop.jpg")
+
+        for bad_path in (None, "", "   ", "no-slash.jpg", "/../evil.jpg", "/bad path.jpg", "/bad\"quote.jpg", 123):
+            item = normalize({"id": 2, "title": "Bad Art", "poster_path": bad_path, "backdrop_path": bad_path})
+            self.assertIsNone(item["poster"], f"poster_path={bad_path!r}")
+            self.assertIsNone(item["poster_small"], f"poster_path={bad_path!r}")
+            self.assertIsNone(item["backdrop"], f"backdrop_path={bad_path!r}")
+
     def test_youtube_trailer_search_url(self):
         self.assertEqual(
             youtube_trailer_search_url("Inception", 2010),
@@ -405,19 +460,24 @@ class TestAppAndRecommendations(unittest.TestCase):
         # import via ast extraction of card_html with its globals instead.
         import ast
         import html as html_mod
+        from urllib.parse import urlparse
 
         source = (ROOT / "app.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
-        card_node = next(
-            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "card_html"
-        )
+        helper_names = {"_safe_image_url", "_extract_valid_candidates", "card_html"}
+        nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in helper_names
+        ]
         ns = {
             "html": html_mod,
-            "YOUTUBE_WATCH_URL": tmdb_client.YOUTUBE_WATCH_URL,
-            "YOUTUBE_SEARCH_URL": tmdb_client.YOUTUBE_SEARCH_URL,
+            "urlparse": urlparse,
+            "is_valid_youtube_watch_url": tmdb_client.is_valid_youtube_watch_url,
+            "is_valid_youtube_search_url": tmdb_client.is_valid_youtube_search_url,
             "youtube_trailer_search_url": tmdb_client.youtube_trailer_search_url,
         }
-        exec(compile(ast.Module(body=[card_node], type_ignores=[]), "app.py", "exec"), ns)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "app.py", "exec"), ns)
         card_html = ns["card_html"]
 
         # Single legacy trailer (official flag unknown -> Watch Trailer, not Official Trailer)
@@ -533,6 +593,22 @@ class TestAppAndRecommendations(unittest.TestCase):
         self.assertIn("▶ Watch Trailer", mixed_invalid)
         self.assertIn('href="https://www.youtube.com/watch?v=validKey"', mixed_invalid)
         self.assertNotIn("trailer-alts", mixed_invalid)
+
+        # Spoofed YouTube domain, empty v=, and unsafe poster URL rejected
+        spoofed = card_html(
+            {
+                "poster": "javascript:alert(1)",
+                "trailer_candidates": [
+                    {"url": "https://www.youtube.com.evil.com/watch?v=fake", "official": True},
+                    {"url": "https://www.youtube.com/watch?v=", "official": True},
+                ],
+            }
+        )
+        self.assertIn("Untitled", spoofed)
+        self.assertNotIn("javascript:", spoofed)
+        self.assertNotIn("evil.com", spoofed)
+        self.assertNotIn("Watch Trailer", spoofed)
+        self.assertNotIn("Official Trailer", spoofed)
 
         # Missing title and no valid trailer: no trailer wrapper rendered
         missing_title = card_html({"title": "   ", "trailer_url": "javascript:alert(1)"})
