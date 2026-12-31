@@ -26,8 +26,11 @@ from recommender import (  # noqa: E402
     ContentRecommender,
     MFRecommender,
     build_search_index,
+    classify_tmdb_match,
     popular_movies,
+    rank_tmdb_results,
     search_movies,
+    split_query_year,
 )
 from tmdb_client import (  # noqa: E402
     LANGUAGES,
@@ -961,6 +964,43 @@ p, span, label {
   vertical-align: middle;
 }
 
+.match-badge-year-ok {
+  background: linear-gradient(120deg, rgba(16, 185, 129, 0.2), rgba(34, 211, 238, 0.22));
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6EE7B7;
+}
+
+.match-badge-diff-year {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #FCD34D;
+}
+
+.source-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-display);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.source-ml {
+  background: rgba(59, 130, 246, 0.18);
+  border: 1px solid rgba(96, 165, 250, 0.4);
+  color: #BFDBFE;
+}
+
+.source-tmdb {
+  background: rgba(139, 92, 246, 0.2);
+  border: 1px solid rgba(167, 139, 250, 0.46);
+  color: #DDD6FE;
+}
+
 /* Empty states */
 .empty-state {
   border-radius: var(--radius);
@@ -1655,6 +1695,150 @@ def render_search_poster(poster_url, title):
         )
 
 
+def _format_match_badge(match_label, year_status, movie_year=None, query_year=None, sim_pct=None):
+    """Build an HTML match badge that never shows bare Exact · 100% on a year mismatch."""
+    label = str(match_label or "Match")
+    extra_cls = ""
+    parts = [label]
+    if year_status == "match":
+        extra_cls = " match-badge-year-ok"
+    elif year_status == "mismatch":
+        extra_cls = " match-badge-diff-year"
+        if query_year is not None and movie_year:
+            parts.append(f"{movie_year} ≠ {query_year}")
+        elif "diff year" not in label.lower():
+            parts.append("Diff year")
+    elif year_status == "unknown" and query_year is not None and "year n/a" not in label.lower():
+        extra_cls = " match-badge-diff-year"
+        parts.append("Year N/A")
+    if sim_pct is not None:
+        parts.append(f"{sim_pct}%")
+    text = html.escape(" · ".join(parts))
+    return f"<span class='match-badge{extra_cls}'>{text}</span>"
+
+
+def render_tmdb_fallback_results(
+    query,
+    tmdb_to_ml,
+    ml_info,
+    key_prefix="fb",
+    exclude_tmdb_ids=None,
+    section_eyebrow="TMDB Live Catalog",
+    section_title=None,
+    section_subtitle="These results come from TMDB. Only movies mapped to MovieLens can be used in ALS/TF-IDF models.",
+    show_empty_state=True,
+    raw_hits=None,
+):
+    """Search TMDB and display ranked results cleanly separated from MovieLens.
+
+    TMDB-only movies are NEVER added to MovieLens `my_ratings` or passed to ALS/TF-IDF.
+    If a TMDB ID maps to a real MovieLens ID via links.csv, users can rate it in MovieLens.
+    Entries whose TMDB ID is in `exclude_tmdb_ids` are omitted to prevent cross-source duplicates.
+    """
+    if not TMDB_KEY:
+        if show_empty_state:
+            render_empty_state(
+                "Not found in local MovieLens catalog",
+                f"MovieLens Latest Small covers ~9,700 movies up to 2018, so '{query}' may not be in the dataset. "
+                "Configure a free TMDB API key to automatically search newer and regional movies worldwide.",
+            )
+        return []
+
+    if raw_hits is None:
+        try:
+            raw_hits = tmdb_search(TMDB_KEY, query)
+        except TMDBError as exc:
+            st.error(str(exc))
+            return []
+
+    _, query_year = split_query_year(query)
+    ranked_hits = rank_tmdb_results(raw_hits, query)
+    excluded = {int(tid) for tid in (exclude_tmdb_ids or ()) if tid is not None}
+    tmdb_hits = [m for m in ranked_hits if int(m["id"]) not in excluded][:8]
+
+    if not tmdb_hits:
+        if show_empty_state and not ranked_hits:
+            render_empty_state(
+                "No matches found in MovieLens or TMDB",
+                f"Could not find '{query}' in either catalog. Check the spelling or try searches like "
+                "'The Matrix', 'Interstellar', 'Inception', or 'The Dark Knight'.",
+            )
+        return []
+
+    section_header(
+        section_eyebrow,
+        section_title or f"TMDB Results for '{query}'",
+        section_subtitle,
+    )
+    for movie in tmdb_hits:
+        tmdb_id = int(movie["id"])
+        mapped_ml_id = tmdb_to_ml.get(tmdb_id)
+        safe_title = html.escape(str(movie.get("title") or "Untitled"))
+        movie_year_raw = movie.get("year")
+        year_txt = html.escape(str(movie_year_raw or "Year N/A"))
+        lang_txt = html.escape((movie.get("language") or "").upper() or "N/A")
+        rating_val = movie.get("rating") or 0
+        rating_txt = f"★ {rating_val:.1f} / 10 (TMDB)" if rating_val else "No TMDB rating"
+        _, match_label, year_status = classify_tmdb_match(movie, query)
+        match_badge_html = _format_match_badge(
+            match_label, year_status, movie_year=movie_year_raw, query_year=query_year
+        )
+        badge_html = (
+            '<span class="source-badge source-ml">MovieLens + TMDB</span>'
+            if mapped_ml_id is not None and mapped_ml_id in ml_info
+            else '<span class="source-badge source-tmdb">TMDB</span>'
+        )
+        with st.container(border=True):
+            c0, c1, c2 = st.columns([0.85, 2.55, 2.2], vertical_alignment="center")
+            with c0:
+                render_search_poster(movie.get("poster") or movie.get("poster_small"), movie.get("title"))
+            c1.markdown(
+                f"**{safe_title}** {match_badge_html}{badge_html}  \n"
+                f"<span style='color:#94A3B8;font-size:0.82rem'>"
+                f"{year_txt} · {lang_txt} · {html.escape(rating_txt)}"
+                f"</span>",
+                unsafe_allow_html=True,
+            )
+            if mapped_ml_id is not None and mapped_ml_id in ml_info:
+                ml_rating = c2.select_slider(
+                    "Rating",
+                    options=RATING_OPTIONS,
+                    value=4,
+                    key=f"{key_prefix}_mlr_{mapped_ml_id}",
+                    label_visibility="collapsed",
+                )
+                if c2.button(
+                    "Add to MovieLens",
+                    key=f"{key_prefix}_mla_{mapped_ml_id}",
+                    icon=":material/add:",
+                    use_container_width=True,
+                ):
+                    st.session_state.my_ratings[int(mapped_ml_id)] = ml_rating
+                    st.rerun()
+            else:
+                wp_rating = c2.select_slider(
+                    "Rating",
+                    options=RATING_OPTIONS,
+                    value=4,
+                    key=f"{key_prefix}_tmr_{tmdb_id}",
+                    label_visibility="collapsed",
+                )
+                if c2.button(
+                    "Add to Worldwide",
+                    key=f"{key_prefix}_tma_{tmdb_id}",
+                    icon=":material/public:",
+                    use_container_width=True,
+                ):
+                    st.session_state.tmdb_ratings[tmdb_id] = {
+                        "title": movie["title"],
+                        "rating": wp_rating,
+                        "poster": movie.get("poster_small"),
+                    }
+                    st.success(f"Added '{movie['title']}' to Worldwide Picks ratings.")
+
+    return tmdb_hits
+
+
 NO_KEY_HELP = (
     "This section requires a free TMDB API key.\n\n"
     "1. Create an account at themoviedb.org and request a key under Settings -> API.\n"
@@ -1989,6 +2173,7 @@ else:
         "Explore collaborative filtering (ALS matrix factorization), TF-IDF genre similarity, fuzzy search, and Bayesian popularity.",
     )
     (ratings, movies), links = get_movielens()
+    tmdb_to_ml = {int(t): int(m) for m, t in links.items()}
     svd, content = get_models(ratings, movies)
     ml_info = get_ml_info(ratings, movies)
     search_index = get_search_index(movies)
@@ -2020,12 +2205,23 @@ else:
                 )
                 total_matches = len(all_matches)
                 if total_matches == 0:
-                    render_empty_state(
-                        "No sufficiently similar movies found",
-                        f"No MovieLens title reached at least {FUZZY_MATCH_THRESHOLD}% similarity for '{query}'. "
-                        "Try a clearer title or check your spelling.",
+                    suffix = (
+                        " — checking TMDB live catalog below."
+                        if TMDB_KEY
+                        else "."
                     )
+                    st.info(
+                        f"No MovieLens title reached at least {FUZZY_MATCH_THRESHOLD}% similarity for '{query}'. "
+                        f"MovieLens Latest Small covers ~9,700 movies up to 2018{suffix}"
+                    )
+                    fallback_hits = render_tmdb_fallback_results(query, tmdb_to_ml, ml_info, key_prefix="ml_fb")
+                    if fallback_hits:
+                        render_collection_explorer(
+                            with_trailers(with_genres(fallback_hits[:8])),
+                            key="explore_ml_tmdb_fb",
+                        )
                 else:
+                    _, query_year = split_query_year(query)
                     show_all = False
                     if total_matches > 20:
                         show_all = st.checkbox(
@@ -2033,48 +2229,136 @@ else:
                             key="ml_show_all",
                         )
                     displayed = all_matches if show_all else all_matches.head(20)
-                    st.markdown(
-                        f'<div class="match-count">Showing {len(displayed)} of {total_matches} '
-                        f'match{"es" if total_matches != 1 else ""} (≥ {FUZZY_MATCH_THRESHOLD}% similarity)</div>',
-                        unsafe_allow_html=True,
-                    )
                     displayed_ids = [int(mid) for mid in displayed["movieId"]]
-                    search_posters = movielens_posters(displayed_ids, links)
+                    displayed_tmdb_ids = {int(links[mid]) for mid in displayed_ids if mid in links}
 
-                    for _, row in displayed.iterrows():
-                        mid = int(row["movieId"])
-                        extra = search_posters.get(mid) or {}
-                        poster_url = extra.get("poster") or extra.get("poster_small")
-                        year_val = row["year"]
-                        year_txt = "" if pd.isna(year_val) else str(int(year_val))
-                        genres_list = [g for g in (row["genres"] or []) if isinstance(g, str) and g]
-                        meta_parts = []
-                        if year_txt:
-                            meta_parts.append(year_txt)
-                        meta_parts.append(", ".join(genres_list) if genres_list else "Genre N/A")
-                        meta_line = html.escape(" · ".join(meta_parts))
-                        sim_pct = int(round(float(row["similarity"])))
-                        safe_row_title = html.escape(str(row["title"]))
-                        with st.container(border=True):
-                            c0, c1, c2 = st.columns([0.85, 2.55, 2.2], vertical_alignment="center")
-                            with c0:
-                                render_search_poster(poster_url, row["title"])
-                            c1.markdown(
-                                f"**{safe_row_title}** "
-                                f"<span class='match-badge'>{sim_pct}% match</span>  \n"
-                                f"<span style='color:#94A3B8;font-size:0.82rem'>{meta_line}</span>",
+                    ml_has_exact_top = bool(
+                        str(all_matches.iloc[0].get("match_type") or "")
+                        in ("Exact", "Exact (year match)")
+                    )
+                    prefetched_tmdb = None
+                    tmdb_error_msg = None
+                    tmdb_leads = False
+                    if TMDB_KEY:
+                        try:
+                            prefetched_tmdb = tmdb_search(TMDB_KEY, query)
+                        except TMDBError as exc:
+                            tmdb_error_msg = str(exc)
+                        if prefetched_tmdb and not ml_has_exact_top:
+                            top_tmdb = rank_tmdb_results(prefetched_tmdb, query)[0]
+                            top_tmdb_tier, _, _ = classify_tmdb_match(top_tmdb, query)
+                            if top_tmdb_tier == 0:
+                                tmdb_leads = True
+
+                    def _render_ml_rows(heading_note=None):
+                        if heading_note:
+                            section_header(
+                                "MovieLens Catalog",
+                                heading_note,
+                                f"Showing {len(displayed)} of {total_matches} MovieLens match{'es' if total_matches != 1 else ''} (up to 2018, ≥ {FUZZY_MATCH_THRESHOLD}% similarity).",
+                            )
+                        else:
+                            st.markdown(
+                                f'<div class="match-count">Showing {len(displayed)} of {total_matches} '
+                                f'MovieLens match{"es" if total_matches != 1 else ""} (≥ {FUZZY_MATCH_THRESHOLD}% similarity)</div>',
                                 unsafe_allow_html=True,
                             )
-                            rating = c2.select_slider(
-                                "Rating",
-                                options=RATING_OPTIONS,
-                                value=4,
-                                key=f"r{mid}",
-                                label_visibility="collapsed",
+                        search_posters = movielens_posters(displayed_ids, links)
+                        for _, row in displayed.iterrows():
+                            mid = int(row["movieId"])
+                            extra = search_posters.get(mid) or {}
+                            poster_url = extra.get("poster") or extra.get("poster_small")
+                            year_val = row["year"]
+                            movie_year_int = None if pd.isna(year_val) else int(year_val)
+                            year_txt = "" if movie_year_int is None else str(movie_year_int)
+                            genres_list = [g for g in (row["genres"] or []) if isinstance(g, str) and g]
+                            meta_parts = []
+                            if year_txt:
+                                meta_parts.append(year_txt)
+                            meta_parts.append(", ".join(genres_list) if genres_list else "Genre N/A")
+                            meta_line = html.escape(" · ".join(meta_parts))
+                            sim_pct = int(round(float(row["similarity"])))
+                            match_badge_html = _format_match_badge(
+                                row.get("match_type") or "Match",
+                                row.get("year_status") or "none",
+                                movie_year=movie_year_int,
+                                query_year=query_year,
+                                sim_pct=sim_pct,
                             )
-                            if c2.button("Add Rating", key=f"a{mid}", icon=":material/add:", use_container_width=True):
-                                st.session_state.my_ratings[mid] = rating
-                                st.rerun()
+                            safe_row_title = html.escape(str(row["title"]))
+                            with st.container(border=True):
+                                c0, c1, c2 = st.columns([0.85, 2.55, 2.2], vertical_alignment="center")
+                                with c0:
+                                    render_search_poster(poster_url, row["title"])
+                                c1.markdown(
+                                    f"**{safe_row_title}** "
+                                    f"{match_badge_html}"
+                                    f"<span class='source-badge source-ml'>MovieLens</span>  \n"
+                                    f"<span style='color:#94A3B8;font-size:0.82rem'>{meta_line}</span>",
+                                    unsafe_allow_html=True,
+                                )
+                                rating = c2.select_slider(
+                                    "Rating",
+                                    options=RATING_OPTIONS,
+                                    value=4,
+                                    key=f"r{mid}",
+                                    label_visibility="collapsed",
+                                )
+                                if c2.button("Add Rating", key=f"a{mid}", icon=":material/add:", use_container_width=True):
+                                    st.session_state.my_ratings[mid] = rating
+                                    st.rerun()
+
+                    if tmdb_leads:
+                        lead_eyebrow = (
+                            f"Exact {query_year} Match · TMDB"
+                            if query_year is not None
+                            else "Exact Match · TMDB Live Catalog"
+                        )
+                        extra_hits = render_tmdb_fallback_results(
+                            query,
+                            tmdb_to_ml,
+                            ml_info,
+                            key_prefix="ml_extra",
+                            exclude_tmdb_ids=displayed_tmdb_ids,
+                            section_eyebrow=lead_eyebrow,
+                            section_title=f"Top TMDB Matches for '{query}'",
+                            section_subtitle="TMDB has an exact match missing from MovieLens (up to 2018). TMDB-only titles go to Worldwide Picks, not MovieLens models.",
+                            show_empty_state=False,
+                            raw_hits=prefetched_tmdb,
+                        )
+                        if extra_hits:
+                            render_collection_explorer(
+                                with_trailers(with_genres(extra_hits[:8])),
+                                key="explore_ml_tmdb_extra",
+                            )
+                        ml_note = (
+                            f"Older Editions / Related in MovieLens (not {query_year})"
+                            if query_year is not None
+                            else "Related MovieLens Matches"
+                        )
+                        _render_ml_rows(heading_note=ml_note)
+                    else:
+                        _render_ml_rows()
+                        if tmdb_error_msg:
+                            st.error(tmdb_error_msg)
+                        elif TMDB_KEY:
+                            extra_hits = render_tmdb_fallback_results(
+                                query,
+                                tmdb_to_ml,
+                                ml_info,
+                                key_prefix="ml_extra",
+                                exclude_tmdb_ids=displayed_tmdb_ids,
+                                section_eyebrow="TMDB Discovery (Newer & Missing)",
+                                section_title=f"More TMDB Matches for '{query}'",
+                                section_subtitle="Deduplicated against the MovieLens matches above. TMDB-only titles go to Worldwide Picks, not MovieLens models.",
+                                show_empty_state=False,
+                                raw_hits=prefetched_tmdb,
+                            )
+                            if extra_hits:
+                                render_collection_explorer(
+                                    with_trailers(with_genres(extra_hits[:8])),
+                                    key="explore_ml_tmdb_extra",
+                                )
 
         with right:
             st.markdown("#### 2. Your Ratings")
@@ -2138,11 +2422,17 @@ else:
         if q:
             title = content.find_title(q)
             if title is None:
-                render_empty_state(
-                    "No sufficiently similar movies found",
-                    f"No MovieLens title reached at least {FUZZY_MATCH_THRESHOLD}% similarity for '{q}'. "
-                    "Try a clearer title or check your spelling.",
+                sim_prefix = "Checking TMDB below — " if TMDB_KEY else ""
+                st.info(
+                    f"'{q}' was not found in the MovieLens catalog (up to 2018). "
+                    f"{sim_prefix}note that TMDB-only titles cannot be queried in the MovieLens TF-IDF similarity model."
                 )
+                sim_fb = render_tmdb_fallback_results(q, tmdb_to_ml, ml_info, key_prefix="sim_fb")
+                if sim_fb:
+                    render_collection_explorer(
+                        with_trailers(with_genres(sim_fb[:8])),
+                        key="explore_sim_tmdb_fb",
+                    )
             else:
                 section_header(
                     "Content Similarity",

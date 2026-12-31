@@ -18,7 +18,9 @@ from recommender import (  # noqa: E402
     ContentRecommender,
     MFRecommender,
     build_search_index,
+    classify_tmdb_match,
     popular_movies,
+    rank_tmdb_results,
     search_movies,
 )
 from tmdb_client import (  # noqa: E402
@@ -799,6 +801,77 @@ class TestAppAndRecommendations(unittest.TestCase):
         self.assertIsNone(content.find_title("xyzqwerty"))
         self.assertIsNone(content.find_title("   "))
 
+    def test_five_tier_search_ranking_and_tmdb_ranking(self):
+        catalog = pd.DataFrame(
+            {
+                "movieId": [1, 2, 3, 4, 5, 6],
+                "title": [
+                    "Batman Beyond: Return of the Joker (2000)",
+                    "Joker (2019)",
+                    "Dune (1984)",
+                    "Dune (2000)",
+                    "Children of Dune (2003)",
+                    "Joker: Folie a Deux (2024)",
+                ],
+                "genres": [["Action"], ["Drama"], ["Sci-Fi"], ["Sci-Fi"], ["Sci-Fi"], ["Drama"]],
+                "year": pd.array([2000, 2019, 1984, 2000, 2003, 2024], dtype="Int64"),
+            }
+        )
+        # Exact match beats Strong (prefix) beats Partial (substring)
+        joker_res = search_movies(catalog, "Joker")
+        self.assertEqual(list(joker_res["movieId"]), [2, 6, 1])
+        self.assertEqual(list(joker_res["match_type"]), ["Exact", "Strong", "Partial"])
+        self.assertEqual(float(joker_res.iloc[0]["similarity"]), 100.0)
+        self.assertLess(float(joker_res.iloc[1]["similarity"]), 100.0)
+        self.assertLess(float(joker_res.iloc[2]["similarity"]), 90.0)
+
+        # Year-matching exact beats year-mismatched exact, with explicit labels
+        dune_1984 = search_movies(catalog, "Dune (1984)")
+        self.assertEqual(list(dune_1984["movieId"]), [3, 4, 5])
+        self.assertEqual(list(dune_1984["match_type"]), ["Exact (year match)", "Exact (diff year)", "Partial"])
+        self.assertEqual(list(dune_1984["year_status"]), ["match", "mismatch", "mismatch"])
+
+        # classify_tmdb_match clearly distinguishes year match vs mismatch
+        self.assertEqual(
+            classify_tmdb_match({"id": 203, "title": "Dune", "year": 2021}, "Dune (2021)"),
+            (0, "Exact (year match)", "match"),
+        )
+        self.assertEqual(
+            classify_tmdb_match({"id": 201, "title": "Dune", "year": 2000}, "Dune (2021)"),
+            (1, "Exact (diff year)", "mismatch"),
+        )
+        self.assertEqual(
+            classify_tmdb_match({"id": 102, "title": "Joker", "year": 2019}, "Joker (2019)"),
+            (0, "Exact (year match)", "match"),
+        )
+        self.assertEqual(
+            classify_tmdb_match({"id": 100, "title": "Batman Beyond: Return of the Joker", "year": 2000}, "Joker (2019)"),
+            (3, "Partial", "mismatch"),
+        )
+
+        # Without query year, newer exact release ranks first
+        dune_any = search_movies(catalog, "Dune")
+        self.assertEqual(list(dune_any["movieId"]), [4, 3, 5])
+
+        # TMDB ranking prioritizes exact + newer/popular, and exact + year when provided
+        tmdb_hits = [
+            {"id": 100, "title": "Batman Beyond: Return of the Joker", "year": 2000, "popularity": 20.0, "votes": 1000},
+            {"id": 101, "title": "Joker: Folie a Deux", "year": 2024, "popularity": 95.0, "votes": 4000},
+            {"id": 102, "title": "Joker", "year": 2019, "popularity": 85.0, "votes": 24000},
+        ]
+        self.assertEqual([m["id"] for m in rank_tmdb_results(tmdb_hits, "Joker")], [102, 101, 100])
+        self.assertEqual([m["id"] for m in rank_tmdb_results(tmdb_hits, "Joker (2019)")], [102, 101, 100])
+
+        dune_tmdb = [
+            {"id": 200, "title": "Dune", "year": 1984, "popularity": 30.0, "votes": 3000},
+            {"id": 201, "title": "Dune", "year": 2000, "popularity": 15.0, "votes": 500},
+            {"id": 202, "title": "Children of Dune", "year": 2003, "popularity": 12.0, "votes": 400},
+            {"id": 203, "title": "Dune", "year": 2021, "popularity": 90.0, "votes": 12000},
+        ]
+        self.assertEqual([m["id"] for m in rank_tmdb_results(dune_tmdb, "Dune")], [203, 201, 200, 202])
+        self.assertEqual([m["id"] for m in rank_tmdb_results(dune_tmdb, "Dune (2021)")], [203, 200, 201, 202])
+        self.assertEqual([m["id"] for m in rank_tmdb_results(dune_tmdb, "Dune (1984)")], [200, 203, 201, 202])
+
     def test_fuzzy_search_on_real_movielens_dataset_if_present(self):
         from data_loader import DEFAULT_DATA_DIR, load_data, load_links
 
@@ -817,8 +890,24 @@ class TestAppAndRecommendations(unittest.TestCase):
             "The Matrx": "matrix, the",
             "Amelie": "amelie",
             "The Matrix": "matrix, the",
+            "The Matrix (1999)": "matrix, the",
+            "The Dark Knight": "dark knight, the",
+            "Spider-Man": "spider-man",
+            "Avengers": "avengers",
             "Paradise": "paradise",
             "Inception": "inception",
+            "Interstellar": "interstellar",
+            "Joker": "joker",
+            "Dune": "dune",
+        }
+        tier_order = {
+            "Exact": 0,
+            "Exact (year match)": 0,
+            "Exact (diff year)": 1,
+            "Exact (year N/A)": 1,
+            "Strong": 2,
+            "Partial": 3,
+            "Fuzzy": 4,
         }
         for query, must_contain in expected_hits.items():
             res = search_movies(movies, query, threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
@@ -828,10 +917,42 @@ class TestAppAndRecommendations(unittest.TestCase):
                 (res["similarity"] >= FUZZY_MATCH_THRESHOLD).all(),
                 f"Found result below threshold for {query!r}",
             )
-            # Sorted descending by similarity
-            sims = list(res["similarity"])
-            self.assertEqual(sims, sorted(sims, reverse=True))
+            # Sorted by 5-tier hierarchy, then descending similarity within each tier
+            keys = [(tier_order[mt], -sim) for mt, sim in zip(res["match_type"], res["similarity"])]
+            self.assertEqual(keys, sorted(keys), f"Ranking order broken for {query!r}")
             self.assertIn(must_contain, res.iloc[0]["title"].lower(), f"Top hit for {query!r}: {res.iloc[0]['title']}")
+
+        # Partial matches must never be scored as exact 100% matches
+        joker_real = search_movies(movies, "Joker", threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
+        self.assertEqual(joker_real.iloc[0]["match_type"], "Partial")
+        self.assertLess(float(joker_real.iloc[0]["similarity"]), 100.0)
+
+        # Dune exact matches precede partial matches; "Diary of a Chambermaid" is demoted out of exact/top-5
+        dune_real = search_movies(movies, "Dune", threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
+        self.assertEqual(list(dune_real.iloc[:2]["title"]), ["Dune (2000)", "Dune (1984)"])
+        self.assertEqual(list(dune_real.iloc[:2]["match_type"]), ["Exact", "Exact"])
+        self.assertEqual(dune_real.iloc[2]["title"], "Children of Dune (2003)")
+        self.assertEqual(dune_real.iloc[2]["match_type"], "Partial")
+        self.assertNotIn("Diary of a Chambermaid", " | ".join(dune_real.iloc[:5]["title"]))
+        chambermaid = dune_real[dune_real["title"].str.contains("Diary of a Chambermaid")]
+        if not chambermaid.empty:
+            self.assertEqual(chambermaid.iloc[0]["match_type"], "Fuzzy")
+            self.assertLess(float(chambermaid.iloc[0]["similarity"]), 90.0)
+
+        # Exact year query boosts Dune (1984) above Dune (2000), without promoting weak fuzzy hits above strong ones
+        dune_1984 = search_movies(movies, "Dune (1984)", threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
+        self.assertEqual(dune_1984.iloc[0]["title"], "Dune (1984)")
+        matrix_1999 = search_movies(movies, "The Matrix (1999)", threshold=FUZZY_MATCH_THRESHOLD, search_index=idx)
+        self.assertEqual(matrix_1999.iloc[0]["title"], "Matrix, The (1999)")
+        self.assertEqual(matrix_1999.iloc[3]["title"], "Animatrix, The (2003)")
+
+        # Post-2018 / absent regional titles are not in MovieLens small (handled via TMDB fallback in app.py)
+        self.assertTrue(search_movies(movies, "Rangasthalam", search_index=idx).empty)
+        self.assertTrue(search_movies(movies, "Rangastalam", search_index=idx).empty)
+        # Future year digits that are part of a title are preserved ("Blade Runner 2049")
+        br2049 = search_movies(movies, "Blade Runner 2049", search_index=idx)
+        self.assertFalse(br2049.empty)
+        self.assertIn("2049", br2049.iloc[0]["title"])
 
         self.assertEqual(links.get(2571), 603)
         self.assertTrue(search_movies(movies, "xyzqwerty", search_index=idx).empty)
