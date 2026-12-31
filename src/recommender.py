@@ -9,7 +9,6 @@ Run `python src/recommender.py` to compare the models on MovieLens.
 """
 
 import numpy as np
-import pandas as pd
 from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -185,9 +184,18 @@ class MFRecommender:
 
     def _top(self, scores, n, min_ratings=20):
         # Ignore movies with very few ratings: their scores are unreliable
-        scores = np.where(self.item_count >= min_ratings, scores, -np.inf)
-        top = np.argpartition(scores, -n)[-n:]
-        top = top[np.argsort(scores[top])[::-1]]
+        if n <= 0:
+            return []
+        eligible = np.flatnonzero((self.item_count >= min_ratings) & np.isfinite(scores))
+        if len(eligible) == 0:
+            return []
+        k = min(int(n), len(eligible))
+        eligible_scores = scores[eligible]
+        if k < len(eligible):
+            part = np.argpartition(eligible_scores, -k)[-k:]
+        else:
+            part = np.arange(len(eligible))
+        top = eligible[part[np.argsort(eligible_scores[part])[::-1]]]
         return [(int(self.item_ids[i]), float(scores[i])) for i in top]
 
 

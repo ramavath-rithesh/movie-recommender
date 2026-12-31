@@ -76,7 +76,7 @@ def is_valid_youtube_watch_url(url):
     if not isinstance(url, str):
         return False
     stripped = url.strip()
-    if not stripped or any(ch.isspace() for ch in stripped):
+    if not stripped or any(ch.isspace() or ord(ch) < 32 for ch in stripped):
         return False
     parsed = urlparse(stripped)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in YOUTUBE_HOSTS:
@@ -92,7 +92,7 @@ def is_valid_youtube_search_url(url):
     if not isinstance(url, str):
         return False
     stripped = url.strip()
-    if not stripped or any(ch.isspace() for ch in stripped):
+    if not stripped or any(ch.isspace() or ord(ch) < 32 for ch in stripped):
         return False
     parsed = urlparse(stripped)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in YOUTUBE_HOSTS:
@@ -190,7 +190,14 @@ def normalize(movie):
     release = movie.get("release_date") or ""
     poster = movie.get("poster_path")
     backdrop = movie.get("backdrop_path")
-    genre_ids = movie.get("genre_ids") or [g["id"] for g in movie.get("genres", [])]
+    genre_ids = movie.get("genre_ids")
+    if not isinstance(genre_ids, list) or not genre_ids:
+        raw_genres = movie.get("genres")
+        genre_ids = (
+            [g["id"] for g in raw_genres if isinstance(g, dict) and "id" in g]
+            if isinstance(raw_genres, list)
+            else []
+        )
     return {
         "id": movie["id"],
         "title": movie.get("title") or movie.get("original_title") or "Untitled",
@@ -272,12 +279,25 @@ class TMDBClient:
 
     def details(self, movie_id):
         """Full details for one movie (poster, overview, language, genres)."""
-        if movie_id not in _DETAILS_CACHE:
-            _DETAILS_CACHE[movie_id] = normalize(self._get(f"/movie/{movie_id}"))
-        return _DETAILS_CACHE[movie_id]
+        mid = _normalize_movie_id(movie_id)
+        if mid is None:
+            raise TMDBError(f"Invalid TMDB movie ID: {movie_id!r}")
+        if mid not in _DETAILS_CACHE:
+            _DETAILS_CACHE[mid] = normalize(self._get(f"/movie/{mid}"))
+        return _DETAILS_CACHE[mid]
 
     def details_many(self, movie_ids, workers=8):
         """Fetch several movies at once. Movies that fail are skipped."""
+        unique_ids = []
+        seen = set()
+        for raw_id in movie_ids:
+            mid = _normalize_movie_id(raw_id)
+            if mid is not None and mid not in seen:
+                seen.add(mid)
+                unique_ids.append(mid)
+        if not unique_ids:
+            return {}
+
         def fetch(movie_id):
             try:
                 return movie_id, self.details(movie_id)
@@ -285,7 +305,7 @@ class TMDBClient:
                 return movie_id, None
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return {i: d for i, d in pool.map(fetch, movie_ids) if d}
+            return {i: d for i, d in pool.map(fetch, unique_ids) if d}
 
     def trailer_candidates(self, movie_id):
         """Return ranked YouTube trailer dicts ({'url', 'official'}), official first."""

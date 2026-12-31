@@ -362,6 +362,23 @@ class TestTMDBTrailers(unittest.TestCase):
             self.assertIsNone(item["poster_small"], f"poster_path={bad_path!r}")
             self.assertIsNone(item["backdrop"], f"backdrop_path={bad_path!r}")
 
+        malformed_genres = normalize({"id": 3, "title": "Weird Genres", "genres": [None, {}, {"id": 28}]})
+        self.assertEqual(malformed_genres["genre_ids"], [28])
+
+    @patch("tmdb_client.requests.get")
+    def test_details_validates_id_and_deduplicates_batch(self, mock_get):
+        tmdb_client._DETAILS_CACHE.clear()
+        client = TMDBClient("test-key")
+        with self.assertRaises(TMDBError):
+            client.details("not-an-id")
+        mock_get.assert_not_called()
+
+        mock_get.return_value = _mock_response({"id": 55, "title": "Test", "poster_path": "/p.jpg"})
+        res = client.details_many([55, 55, None, -1, "bad"])
+        self.assertEqual(list(res.keys()), [55])
+        self.assertEqual(mock_get.call_count, 1)
+        tmdb_client._DETAILS_CACHE.clear()
+
     def test_youtube_trailer_search_url(self):
         self.assertEqual(
             youtube_trailer_search_url("Inception", 2010),
@@ -689,6 +706,11 @@ class TestAppAndRecommendations(unittest.TestCase):
         mf = MFRecommender(n_factors=2, n_iter=2).fit(ratings)
         mf_recs = mf.recommend_for_ratings({1: 5.0}, n=2, min_ratings=1)
         self.assertEqual(len(mf_recs), 2)
+        # Edge cases: requesting more items than eligible, or 0 items
+        mf_over = mf.recommend_for_ratings({1: 5.0}, n=50, min_ratings=1)
+        self.assertEqual(len(mf_over), 2)
+        self.assertEqual(mf.recommend_for_ratings({1: 5.0}, n=0, min_ratings=1), [])
+        self.assertEqual(mf.recommend_for_ratings({1: 5.0}, n=5, min_ratings=999), [])
 
 
 if __name__ == "__main__":

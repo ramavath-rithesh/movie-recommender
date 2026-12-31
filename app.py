@@ -909,7 +909,11 @@ def card_html(movie):
     language = movie.get("language") or ""
     lang_tag = f'<div class="lang">{html.escape(language.upper())}</div>' if language else ""
     overview = html.escape((movie.get("overview") or "No description available.")[:230])
-    chips = "".join(f"<span>{html.escape(g)}</span>" for g in (movie.get("genres") or [])[:2])
+    chips = "".join(
+        f"<span>{html.escape(g)}</span>"
+        for g in (movie.get("genres") or [])[:2]
+        if isinstance(g, str) and g
+    )
     year = html.escape(str(movie.get("year") or ""))
     valid_candidates = _extract_valid_candidates(movie)
 
@@ -1053,7 +1057,8 @@ def render_hero(movie=None):
     if lang:
         pills.append(f'<span class="meta-pill">{lang}</span>')
     for g in (movie.get("genres") or [])[:3]:
-        pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
+        if isinstance(g, str) and g:
+            pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
 
     candidates = _extract_valid_candidates(movie)
     actions = []
@@ -1114,7 +1119,8 @@ def render_movie_details(movie):
     if lang:
         pills.append(f'<span class="meta-pill">{html.escape(lang.upper())}</span>')
     for g in (movie.get("genres") or [])[:4]:
-        pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
+        if isinstance(g, str) and g:
+            pills.append(f'<span class="meta-pill">{html.escape(g)}</span>')
 
     overview = html.escape(movie.get("overview") or "No overview available for this movie.")
 
